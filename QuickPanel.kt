@@ -52,10 +52,9 @@ class QuickPanel(private val svc: Context, private val overlay: () -> SubSink?) 
         Item("لون الخط", { Config.COLORS[Prefs.colorIdx(svc)].first }, { d -> Prefs.setColorIdx(svc, wrap(Prefs.colorIdx(svc) + d, Config.COLORS.size)) }),
         Item("نصوص المشهد", { if (Prefs.screenText(svc)) "تعمل" else "متوقفة" }, { _ -> Prefs.setScreenText(svc, !Prefs.screenText(svc)) }),
         Item("ترجمة إلى", { Prefs.target(svc).label }, { d -> Prefs.setTargetIdx(svc, wrap(Prefs.targetIdx(svc) + d, Config.TARGETS.size)) }),
-        Item("الإعدادات الكاملة", { "←" }, { _ -> }, ok = {
-            hide()
-            svc.startActivity(Intent(svc, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-        }),
+        // everything is changed here, over the channel: nothing in this panel leaves what is playing
+        Item("لغة الفيلم", { Prefs.source(svc).label }, { d -> Prefs.setSourceIdx(svc, wrap(Prefs.sourceIdx(svc) + d, Config.SOURCES.size)) }),
+        Item("الدقة والسرعة", { Prefs.mode(svc).label }, { d -> Prefs.setModeIdx(svc, wrap(Prefs.modeIdx(svc) + d, Config.MODES.size)) }),
     )
 
     private fun fmtAdj(ms: Long): String {

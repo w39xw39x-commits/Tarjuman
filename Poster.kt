@@ -9,11 +9,18 @@ import java.net.URL
 /** When a film / series is recognised, shows its poster, name and rating for a few seconds. */
 object Poster {
     @Volatile private var lastId = ""
+    @Volatile private var lastAt = 0L
 
+    /**
+     * Shown every time a film / series is recognised - also when zapping back to it later.
+     * Only the same title again within a minute is skipped (it is still on screen / just seen).
+     */
     fun show(sink: SubSink?, id: String, fallbackName: String) {
         val imdb = id.substringBefore(':')
-        if (sink == null || !imdb.startsWith("tt") || imdb == lastId) return
-        lastId = imdb
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (sink == null || !imdb.startsWith("tt")) return
+        if (id == lastId && now - lastAt < 60000) return
+        lastId = id; lastAt = now
         val type = if (id.contains(':')) "series" else "movie"
         try {
             val meta = JSONObject(text("https://v3-cinemeta.strem.io/meta/$type/$imdb.json") ?: return)

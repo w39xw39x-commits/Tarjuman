@@ -137,6 +137,9 @@ class SubtitleSync(
                 offsetMs = off; deltas.clear(); liveMiss = 0; misses = 0
                 lastConfirmAt = now; state = State.LOCKED; lockedAt = now
                 onTakeOver(); startTicker()
+                // zapped back to it (satellite or IPTV): show what is playing again
+                val pid = id; val pname = name
+                Thread { Poster.show(overlay, pid, pname) }.start()
                 return
             }
             if (state != State.SEARCHING && id == mediaId) {
