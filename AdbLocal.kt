@@ -43,7 +43,7 @@ object AdbLocal {
     /** ports the receiver's classic adbd may listen on */
     val PORTS = intArrayOf(5556, 5555)
 
-    private class Msg(val cmd: Int, val a0: Int, val a1: Int, val data: ByteArray)
+    internal class Msg(val cmd: Int, val a0: Int, val a1: Int, val data: ByteArray)
 
     class Conn internal constructor(private val sock: Socket) : AutoCloseable {
         private val inp = DataInputStream(sock.getInputStream().buffered(64 * 1024))
