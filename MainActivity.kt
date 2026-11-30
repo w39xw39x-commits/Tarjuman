@@ -391,6 +391,8 @@ class MainActivity : Activity() {
         }
         val ch = src.channels.getOrNull(i)
         TvSource.tune(tv, src, ch)
+        // the settings screen previews the picture only: opening the app must never be loud
+        try { tv.setStreamVolume(0f) } catch (_: Exception) { }
         infoBar.text = if (ch != null) "●  ${ch.number}  ·  ${ch.name}" else "●  ${src.label}"
     }
 
@@ -405,6 +407,7 @@ class MainActivity : Activity() {
             playerView = it; screen.addView(it, 0, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         }
         val p = iptv ?: ExoPlayer.Builder(this).build().also { iptv = it; pv.player = it }
+        p.volume = 0f   // picture-only preview: the app volume is often far above the receiver's own
         if (ch.url.contains(".m3u8", true)) p.setMediaItem(MediaItem.fromUri(ch.url))
         else p.setMediaSource(androidx.media3.exoplayer.source.ProgressiveMediaSource.Factory(TeeDataSource.Factory(TeeHub.get(ch.url)) { 0L })
             .createMediaSource(MediaItem.fromUri(ch.url)))

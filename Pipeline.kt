@@ -86,6 +86,7 @@ class Pipeline(
     /** the picture already carries subtitles in the viewer's language: show nothing, poster only */
     @Volatile var subtitled = false
         private set
+    private var lastShowingCheck = 0L
     private val subVotes = ArrayDeque<Boolean>()
     @Volatile private var lastSubsCheck = 0L
     @Volatile private var checkingSubs = false
@@ -159,6 +160,15 @@ class Pipeline(
         if (closed || now < pausedUntil || now - s.endMs > 9000) return emptyList()
         // subtitled channel and the film is already known: nothing to listen for, save the quota
         if (subtitled && sync.state != SubtitleSync.State.SEARCHING) return emptyList()
+        // a ready subtitle file is on screen: it needs no live translation, only a check now and
+        // then that the film is still playing (ad break, channel change) - one clip per 12 s
+        // instead of every clip saves most of the shared free quota
+        if (sync.showing) {
+            synchronized(this) {
+                if (now - lastShowingCheck < 12000) return emptyList()
+                lastShowingCheck = now
+            }
+        }
 
         val t = target
         val hint = source.takeIf { it.code != "auto" }?.english

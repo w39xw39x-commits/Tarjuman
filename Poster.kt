@@ -34,7 +34,8 @@ object Poster {
             val line = listOfNotNull(rating?.let { "★ $it IMDb" }, year, genres).joinToString("   ")
             val bmp = meta.optString("poster").takeIf { it.startsWith("http") }?.let { image(it) }
             sink.card(bmp, name, line, 8000)
-        } catch (_: Exception) { }
+            android.util.Log.i("TJSYNC", "poster shown: $name ${if (bmp == null) "(no image)" else ""}")
+        } catch (e: Exception) { android.util.Log.w("TJSYNC", "poster failed for $id: ${e.message}") }
     }
 
     private fun open(u: String): HttpURLConnection = (URL(u).openConnection() as HttpURLConnection).apply {

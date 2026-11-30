@@ -46,7 +46,8 @@ class QuickPanel(private val svc: Context, private val overlay: () -> SubSink?) 
         Item("التزامن", { fmtAdj(Prefs.syncAdjustMs(svc)) }, { d -> Prefs.setSyncAdjustMs(svc, Prefs.syncAdjustMs(svc) + d * 250L) }, ok = {
             Prefs.setSyncAdjustMs(svc, 0L) // OK = back to 0
         }),
-        Item("ترجمة جاهزة", { readyLabel() }, { _ -> Prefs.setReadySubs(svc, !Prefs.readySubs(svc)) }),
+        // on/off only with OK: ◀▶ while moving through the panel must not switch it off by accident
+        Item("ترجمة جاهزة", { readyLabel() }, { _ -> }, ok = { Prefs.setReadySubs(svc, !Prefs.readySubs(svc)) }),
         Item("نوع الخط", { Config.FACES[Prefs.faceIdx(svc)].label }, { d -> Prefs.setFaceIdx(svc, wrap(Prefs.faceIdx(svc) + d, Config.FACES.size)) }),
         Item("حجم الخط", { "${Prefs.fontSp(svc)}" }, { d -> Prefs.setFontIdx(svc, (Prefs.fontIdx(svc) + d).coerceIn(0, Config.FONT_SIZES.size - 1)) }),
         Item("لون الخط", { Config.COLORS[Prefs.colorIdx(svc)].first }, { d -> Prefs.setColorIdx(svc, wrap(Prefs.colorIdx(svc) + d, Config.COLORS.size)) }),

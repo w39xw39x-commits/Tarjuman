@@ -206,7 +206,8 @@ class PlayerActivity : Activity() {
         // listener side: speech -> segments -> translation, placed on the film timeline
         val seg = Segmenter(PLAYER_MODE) { pipeline?.submit(it) }
         segmenter = seg
-        adMarks.clear(); shownSpokenAt = -1L; frozenSince = 0L; holding = false
+        adMarks.clear(); shownSpokenAt = -1L; frozenSince = 0L; holding = false; catchingUp = false
+        lastLateAt = SystemClock.elapsedRealtime(); lastShrinkAt = lastLateAt
         pipeline = Pipeline(this, sink, cueSink = { cue -> ui.post { place(cue) } }, modeOverride = PLAYER_MODE,
             adSink = { a, b -> ui.post { markAd(a, b) } },
             // ready subtitle files appear with the delayed picture (measured lag, or the set delay until then)
@@ -315,6 +316,7 @@ class PlayerActivity : Activity() {
         if (now > at + 250) {
             // arrived after its moment: the screen should wait a little longer next time (hidden
             // tuning) - at most one step per 10 s, so one bad moment cannot push the picture to 12 s
+            lastLateAt = now
             if (now - lastGrowAt > 10000) {
                 lastGrowAt = now
                 delayMs = min(12000L, delayMs + 1500L)
@@ -367,6 +369,35 @@ class PlayerActivity : Activity() {
      * arrives after its moment. The moment the measured lag is clearly short, the picture is held
      * for exactly the missing time, so the gap is back at once instead of after a minute of losses.
      */
+    private var lastLateAt = 0L
+    private var lastShrinkAt = 0L
+    private var catchingUp = false
+
+    /**
+     * The picture should be only as late as the translation needs. After a minute with no line
+     * arriving late, the wanted delay steps down (0.5 s, never under 5 s); while the picture is
+     * clearly later than wanted it plays 6 % faster (barely noticeable) until it is back.
+     */
+    private fun trimDelay(s: ExoPlayer, now: Long) {
+        if (tee == null) return                       // HLS keeps its own live offset
+        if (now - lastLateAt > 60000 && now - lastShrinkAt > 60000 && delayMs > 5000) {
+            lastShrinkAt = now
+            delayMs = maxOf(5000L, delayMs - 500L)
+            tee?.delayMs = delayMs
+        }
+        val measured = lag.lagMs
+        if (measured < 0 || holding) return
+        if (!catchingUp && measured > delayMs + 2500) {
+            catchingUp = true
+            s.setPlaybackSpeed(1.06f)
+            android.util.Log.i("TJPLAY", "picture later than needed (lag=$measured want $delayMs): catching up")
+        } else if (catchingUp && measured <= delayMs + 500) {
+            catchingUp = false
+            s.setPlaybackSpeed(1f)
+            android.util.Log.i("TJPLAY", "caught up (lag=$measured)")
+        }
+    }
+
     private fun keepDelay(s: ExoPlayer, now: Long) {
         val measured = lag.lagMs
         if (holding || measured < 0 || !s.isPlaying || now - lastHoldAt < 12000) return
@@ -386,7 +417,7 @@ class PlayerActivity : Activity() {
                 val now = SystemClock.elapsedRealtime()
                 clock.addLast(now to mediaNow(a))
                 while (clock.size > 1200) clock.removeFirst()       // ~2 min at 100 ms
-                if (s != null) { followPicture(s, now); keepDelay(s, now) }
+                if (s != null) { followPicture(s, now); keepDelay(s, now); trimDelay(s, now) }
             }
             if (s != null && subsOn && pictureMoving) {
                 val m = SystemClock.elapsedRealtime()
