@@ -33,6 +33,11 @@ class Pipeline(
     private val cueSink: ((Cue) -> Unit)? = null,
     /** Built-in player mode can afford the most accurate model: the picture waits for the text. */
     private val modeOverride: Mode? = null,
+    /**
+     * Built-in player mode: an advert was heard between these device times (start, end). The player
+     * still has the delayed picture to come, so it drops every waiting line from that stretch.
+     */
+    private val adSink: ((Long, Long) -> Unit)? = null,
 ) {
     private val app = ctx.applicationContext
     private val ai = AiClient(Prefs.apiKey(app))
@@ -115,6 +120,7 @@ class Pipeline(
         if (isAd && adRun == 0L) ui.post { ui.removeCallbacksAndMessages(null); overlay?.hideSubtitle() } // ad starts: clear the screen
         if (isAd || (dominant != null && spoken.isNotEmpty() && spoken != dominant)) {
             Log.i("TJSYNC", "skip ad=${stt.ad} run=${adRun / 1000}s lang=$spoken main=$dominant heard=\"${stt.text.take(90)}\"")
+            adSink?.invoke(s.startMs, s.endMs)
             return emptyList()
         }
         if (stt.ad) Log.i("TJSYNC", "ad verdicts for ${adRun / 1000}s: ignored, translating \"${stt.text.take(60)}\"")

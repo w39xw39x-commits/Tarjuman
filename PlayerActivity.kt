@@ -203,7 +203,9 @@ class PlayerActivity : Activity() {
         // listener side: speech -> segments -> translation, placed on the film timeline
         val seg = Segmenter(PLAYER_MODE) { pipeline?.submit(it) }
         segmenter = seg
-        pipeline = Pipeline(this, sink, cueSink = { cue -> ui.post { place(cue) } }, modeOverride = PLAYER_MODE)
+        adMarks.clear(); shownSpokenAt = -1L
+        pipeline = Pipeline(this, sink, cueSink = { cue -> ui.post { place(cue) } }, modeOverride = PLAYER_MODE,
+            adSink = { a, b -> ui.post { markAd(a, b) } })
         val meter = AudioLag().also { lag = it }      // a new channel: measure afresh
         val tap = PcmTap { f, n -> seg.push(f, n); meter.ahead(f, n) }
 
@@ -293,6 +295,7 @@ class PlayerActivity : Activity() {
      * or tune the delay if it is already late.
      */
     private fun place(cue: Cue) {
+        if (inAd(cue.spokenAt)) return               // part of an advert: never shown
         val now = SystemClock.elapsedRealtime()
         val measured = lag.lagMs
         val at: Long = if (measured >= 0) {
@@ -326,6 +329,8 @@ class PlayerActivity : Activity() {
                 val m = SystemClock.elapsedRealtime()
                 while (queue.isNotEmpty() && queue.first().first <= m) {
                     val (start, cue) = queue.removeAt(0)
+                    if (inAd(cue.spokenAt)) continue
+                    shownSpokenAt = cue.spokenAt
                     val late = m - start
                     if (late > cue.spokenDur + 1200) continue
                     val next = queue.firstOrNull()?.first
@@ -341,6 +346,33 @@ class PlayerActivity : Activity() {
     // ------------------------------------------------------------------ subtitle drawing
 
     private val hideSub = Runnable { subView.visibility = View.INVISIBLE }
+
+    // ------------------------------------------------------------------ adverts
+
+    /** stretches of sound (device time of the listener) judged to be adverts */
+    private val adMarks = ArrayDeque<Pair<Long, Long>>()
+    /** when the line now on screen was spoken (-1 = none) */
+    private var shownSpokenAt = -1L
+
+    /**
+     * Lines spoken this long before an advert clip are dropped too: the clip that opens an
+     * advert break is often not recognised yet, but the next one is, and the picture is still
+     * seconds behind, so they are removed before anyone sees them.
+     */
+    private val AD_BEFORE_MS = 6000L
+    private val AD_AFTER_MS = 1500L
+
+    private fun inAd(spokenAt: Long): Boolean =
+        adMarks.any { spokenAt >= it.first - AD_BEFORE_MS && spokenAt <= it.second + AD_AFTER_MS }
+
+    private fun markAd(start: Long, end: Long) {
+        adMarks.addLast(start to end)
+        while (adMarks.size > 60) adMarks.removeFirst()
+        val dropped = queue.count { inAd(it.second.spokenAt) }
+        queue.removeAll { inAd(it.second.spokenAt) }
+        if (shownSpokenAt >= 0 && inAd(shownSpokenAt)) { subView.visibility = View.INVISIBLE; shownSpokenAt = -1L }
+        if (dropped > 0) android.util.Log.i("TJSYNC", "advert: dropped $dropped waiting line(s)")
+    }
 
     private fun showSub(text: String, dur: Long) {
         SubStyle.apply(this, subView)
