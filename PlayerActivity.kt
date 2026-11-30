@@ -166,14 +166,17 @@ class PlayerActivity : Activity() {
             it.scheduleWithFixedDelay({ try { lag.update() } catch (e: Exception) { android.util.Log.w("TJLAG", "update", e) } },
                 3, 2, java.util.concurrent.TimeUnit.SECONDS)
         }
-        if (Prefs.screenText(this)) {
+        val readText = Prefs.screenText(this)
+        val checkSubs = Prefs.readySubs(this)
+        if (readText || checkSubs) {
             val m = resources.displayMetrics
             watcher = try {
                 ScreenTextWatcher(null, m.widthPixels, m.heightPixels, m.densityDpi, frames = {
                     val l = java.util.concurrent.CountDownLatch(1); var b: android.graphics.Bitmap? = null
                     ui.post { b = try { if (texture.isAvailable) texture.getBitmap(640, 360) else null } catch (_: Exception) { null }; l.countDown() }
                     l.await(600, java.util.concurrent.TimeUnit.MILLISECONDS); b
-                }) { t -> pipeline?.onScreenText(t) }.also { it.start() }
+                }, readText = readText,
+                    onSubsFrame = if (checkSubs) { f -> pipeline?.checkBurnedSubs(f) } else null) { t -> pipeline?.onScreenText(t) }.also { it.start() }
             } catch (_: Throwable) { null }
         }
     }

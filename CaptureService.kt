@@ -76,10 +76,15 @@ class CaptureService : Service() {
         running = true
         overlay = OverlayHost.get(this)
         pipeline = Pipeline(this, overlay)
-        if (Prefs.screenText(this)) {
+        // scene captions (option) and, with ready subtitles on, a look now and then for subtitles
+        // already burned into the picture (then Tarjuman stays silent and only shows the poster)
+        val readText = Prefs.screenText(this)
+        val checkSubs = Prefs.readySubs(this)
+        if (readText || checkSubs) {
             val m = resources.displayMetrics
             screenWatcher = try {
-                ScreenTextWatcher(p, m.widthPixels, m.heightPixels, m.densityDpi) { pipeline?.onScreenText(it) }
+                ScreenTextWatcher(p, m.widthPixels, m.heightPixels, m.densityDpi, readText = readText,
+                    onSubsFrame = if (checkSubs) { f -> pipeline?.checkBurnedSubs(f) } else null) { pipeline?.onScreenText(it) }
                     .also { it.start() }
             } catch (_: Throwable) { null }
         }

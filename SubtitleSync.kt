@@ -79,6 +79,8 @@ class SubtitleSync(
 
     val enabled: Boolean get() = key.isNotBlank() && Prefs.readySubs(app)
     @Volatile private var toldOff = false
+    /** the channel already shows subtitles: recognise the film (poster) but show no lines */
+    @Volatile var silent = false
     val showing: Boolean get() = state == State.LOCKED && cues.isNotEmpty()
 
     /** An ad break (or pause) inside a recognised film: show nothing at all, wait for the film. */
@@ -214,9 +216,25 @@ class SubtitleSync(
     // ------------------------------------------------------------------ download
 
     private fun load(id: String, imdb: String, season: Int, episode: Int, name: String, off: Long, srcLang: String) {
+        if (silent) {
+            // subtitled channel: the film is known, show its poster; no file, no translation needed
+            synchronized(this) {
+                if (closed) return
+                mediaId = id; title = name; offsetMs = off
+                state = State.LOCKED; lastConfirmAt = SystemClock.elapsedRealtime(); misses = 0
+            }
+            Log.i("TJSYNC", "subtitled channel: recognised $name (poster only)")
+            Thread { Poster.show(overlay, id, name) }.start()
+            return
+        }
         val target = Prefs.target(app)
         // several sites, best first; each file decoded and checked to really be in that language
-        val found = sources.find(imdb, season, episode, name, target, srcLang) ?: return
+        val found = sources.find(imdb, season, episode, name, target, srcLang) ?: run {
+            // recognised but no subtitle file anywhere: still show what is playing
+            Log.i("TJSYNC", "recognised $name, no subtitle file found")
+            Thread { Poster.show(overlay, id, name) }.start()
+            return
+        }
         val f = found.cues
         val translate = found.needsTranslation
         // original-language lines of the same film, only to recognise ad breaks quickly
@@ -234,7 +252,7 @@ class SubtitleSync(
         Log.i("TJSYNC", "LOCKED $name off=$off cues=${f.size}")
         onTakeOver()
         lockedAt = SystemClock.elapsedRealtime()
-        overlay?.flash("✓ ترجمة جاهزة: $name" + (if (found.machine) " (آلية)" else ""), 3500)
+        if (!silent) overlay?.flash("✓ ترجمة جاهزة: $name" + (if (found.machine) " (آلية)" else ""), 3500)
         val pid = id; val pname = name
         Thread { Poster.show(overlay, pid, pname) }.start()
         startTicker()
@@ -282,13 +300,13 @@ class SubtitleSync(
                     val text = if (needsTranslation) translated[i] else list[i].text
                     if (text != null) {
                         shownIdx = i
-                        overlay?.show(text, (list[i].endMs - v + 120).coerceIn(500L, 8000L))
+                        if (!silent) overlay?.show(text, (list[i].endMs - v + 120).coerceIn(500L, 8000L))
                     }
                 }
             } else if (shownIdx >= 0 && i != shownIdx) {
                 shownIdx = -1
             }
-            if (needsTranslation) translateAhead(list, v)
+            if (needsTranslation && !silent) translateAhead(list, v)
             val now = SystemClock.elapsedRealtime()
             if (now - lastAlignAt > 8000 && now - lockedAt > 25000) {
                 lastAlignAt = now

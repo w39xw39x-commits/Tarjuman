@@ -81,6 +81,66 @@ class Pipeline(
         pool.execute { ai.warmUp() }
     }
 
+    // ------------------------------------------------------------------ channel already subtitled
+
+    /** the picture already carries subtitles in the viewer's language: show nothing, poster only */
+    @Volatile var subtitled = false
+        private set
+    private val subVotes = ArrayDeque<Boolean>()
+    @Volatile private var lastSubsCheck = 0L
+    @Volatile private var checkingSubs = false
+
+    /**
+     * A frame from the screen: are subtitles in the viewer's language burned into it? Two "yes"
+     * out of the last three looks = subtitled channel (checked every 20 s, every 60 s once settled).
+     */
+    fun checkBurnedSubs(frame: android.graphics.Bitmap) {
+        val now = SystemClock.elapsedRealtime()
+        val settled = synchronized(subVotes) { subVotes.size >= 3 && subVotes.all { it == subtitled } }
+        if (closed || checkingSubs || now - lastSubsCheck < (if (settled) 60000L else 20000L)) return
+        lastSubsCheck = now
+        val jpeg = bottomJpeg(frame) ?: return       // black frame (protected satellite picture): nothing to judge
+        checkingSubs = true
+        pool.execute {
+            try {
+                val lang = ai.burnedSubs(jpeg, Config.CHAT_MODEL) ?: return@execute
+                val yes = lang == target.code
+                val decided = synchronized(subVotes) {
+                    subVotes.addLast(yes); while (subVotes.size > 3) subVotes.removeFirst()
+                    subVotes.count { it } >= 2
+                }
+                Log.i("TJSYNC", "burned-in subtitles: lang=\"$lang\" -> ${if (yes) "yes" else "no"}, subtitled=$decided")
+                if (decided != subtitled) {
+                    subtitled = decided
+                    sync.silent = decided
+                    if (decided) {
+                        ui.post { ui.removeCallbacksAndMessages(null); overlay?.hideSubtitle() }
+                        overlay?.flash("القناة مترجمة بالعربية — ترجمان يعرض البوستر فقط", 4000)
+                    } else overlay?.flash("✓ الترجمة مفعّلة", 2500)
+                }
+            } catch (e: Exception) { Log.w("Tarjuman", "subs check", e) }
+            finally { checkingSubs = false }
+        }
+    }
+
+    /** bottom 38% of the frame as a small JPEG, or null if it is (nearly) black */
+    private fun bottomJpeg(b: android.graphics.Bitmap): ByteArray? = try {
+        val top = (b.height * 0.62).toInt()
+        val crop = android.graphics.Bitmap.createBitmap(b, 0, top, b.width, b.height - top)
+        var sum = 0L; var n = 0
+        val stepX = maxOf(1, crop.width / 40); val stepY = maxOf(1, crop.height / 12)
+        for (y in 0 until crop.height step stepY) for (x in 0 until crop.width step stepX) {
+            val p = crop.getPixel(x, y)
+            sum += ((p shr 16) and 0xff) + ((p shr 8) and 0xff) + (p and 0xff); n++
+        }
+        if (n == 0 || sum / (3 * n) < 10) null
+        else {
+            val w = 640; val h = maxOf(1, crop.height * w / crop.width)
+            val small = android.graphics.Bitmap.createScaledBitmap(crop, w, h, true)
+            java.io.ByteArrayOutputStream().also { small.compress(android.graphics.Bitmap.CompressFormat.JPEG, 70, it) }.toByteArray()
+        }
+    } catch (_: Exception) { null }
+
     fun submit(s: Segment) {
         if (closed) return
         synchronized(this) { dispatched[s.seq] = SystemClock.elapsedRealtime() }
@@ -97,6 +157,8 @@ class Pipeline(
     private fun process(s: Segment): List<Cue> {
         val now = SystemClock.elapsedRealtime()
         if (closed || now < pausedUntil || now - s.endMs > 9000) return emptyList()
+        // subtitled channel and the film is already known: nothing to listen for, save the quota
+        if (subtitled && sync.state != SubtitleSync.State.SEARCHING) return emptyList()
 
         val t = target
         val hint = source.takeIf { it.code != "auto" }?.english
@@ -130,6 +192,12 @@ class Pipeline(
         }
         if (stt.ad) Log.i("TJSYNC", "ad verdicts for ${adRun / 1000}s: ignored, translating \"${stt.text.take(60)}\"")
         if (spoken == t.code || spoken == t.english.lowercase()) return emptyList()
+        if (subtitled) {
+            // the picture has its own subtitles: only recognise the film (for its poster), show nothing
+            sync.observe(stt.segs.map { it.text to (s.startMs + it.startMs) }, stt.language,
+                stt.segs.map { it.translated to (s.startMs + it.startMs) })
+            return emptyList()
+        }
 
         synchronized(this) {
             stt.segs.forEach { history.addLast(it.translated) }

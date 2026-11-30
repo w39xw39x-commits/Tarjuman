@@ -34,8 +34,15 @@ class ScreenTextWatcher(
     private val dpi: Int,
     /** frames from our own player (no screen capture needed) */
     private val frames: (() -> Bitmap?)? = null,
+    /** read and translate captions in the scene (the "scene titles" option) */
+    private val readText: Boolean = true,
+    /** now and then: a frame to check for subtitles already burned into the picture */
+    private val onSubsFrame: ((Bitmap) -> Unit)? = null,
     private val onText: (String) -> Unit,
 ) {
+    /** how often a frame is handed to [onSubsFrame] (shorter while undecided) */
+    @Volatile var subsEveryMs = 15000L
+    private var lastSubsAt = 0L
     private val thread = HandlerThread("tarjuman-screen").apply { start() }
     private val h = Handler(thread.looper)
     private val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
@@ -81,6 +88,12 @@ class ScreenTextWatcher(
         } finally {
             img.close()
         } }
+        val nowSubs = SystemClock.elapsedRealtime()
+        if (onSubsFrame != null && nowSubs - lastSubsAt > subsEveryMs) {
+            lastSubsAt = nowSubs
+            onSubsFrame.invoke(bmp.copy(Bitmap.Config.ARGB_8888, false))
+        }
+        if (!readText) return
         val H = bmp.height.toFloat()
         val W = bmp.width.toFloat()
         val result = Tasks.await(recognizer.process(InputImage.fromBitmap(bmp, 0)), 3, TimeUnit.SECONDS)

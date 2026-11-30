@@ -96,6 +96,25 @@ class AiClient(private val key: String) {
         return if (out.size == lines.size) out else emptyList()
     }
 
+    /**
+     * Bottom part of a TV frame (JPEG): are dialogue subtitles burned into the picture, and in
+     * which language? Returns the ISO 639-1 code, "" for none, or null when unsure / failed.
+     */
+    fun burnedSubs(jpeg: ByteArray, model: String): String? {
+        val prompt = "This is the bottom part of one TV frame. Are there SUBTITLES burned into the picture " +
+            "(one or two lines of spoken dialogue, usually white text near the bottom centre)? " +
+            "Ignore channel logos, news tickers, scrolling bands, captions naming a place or a person, credits and adverts. " +
+            "Return JSON: {\"subs\":true|false,\"lang\":\"<ISO 639-1 of the subtitle text, or empty>\"}"
+        val parts = JSONArray()
+            .put(JSONObject().put("inline_data", JSONObject()
+                .put("mime_type", "image/jpeg")
+                .put("data", Base64.encodeToString(jpeg, Base64.NO_WRAP))))
+            .put(JSONObject().put("text", prompt))
+        val json = generate(model, parts, 0.0)
+        if (!json.has("subs")) return null
+        return if (json.optBoolean("subs", false)) json.optString("lang", "").lowercase().take(2) else ""
+    }
+
     /** Text the camera shows (letter, note, phone message). */
     fun translateScreen(text: String, target: Lang, model: String): String {
         val prompt = "This text appears ON SCREEN on a TV channel: a caption naming a place, town, landmark or person, " +
