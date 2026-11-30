@@ -125,5 +125,34 @@ object Prefs {
     fun toggleKey(c: Context) = sp(c).getInt("tkey", KeyEvent.KEYCODE_PROG_RED)
     fun setToggleKey(c: Context, v: Int) = sp(c).edit().putInt("tkey", v).apply()
 
-    fun keyName(code: Int): String = KeyEvent.keyCodeToString(code).removePrefix("KEYCODE_")
+    fun keyName(code: Int): String = Keys.NAMES[code] ?: KeyEvent.keyCodeToString(code).removePrefix("KEYCODE_")
+}
+
+/** Remote keys: which ones belong to the system and must never become the translation key. */
+object Keys {
+    /** navigation, volume, power, home, menu, channels, digits, inputs, assistant: the receiver needs them */
+    val SYSTEM: Set<Int> = setOf(
+        KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER,
+        KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN, KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT,
+        KeyEvent.KEYCODE_BACK, KeyEvent.KEYCODE_HOME, KeyEvent.KEYCODE_MENU, KeyEvent.KEYCODE_SETTINGS,
+        KeyEvent.KEYCODE_POWER, KeyEvent.KEYCODE_SLEEP, KeyEvent.KEYCODE_WAKEUP, KeyEvent.KEYCODE_TV_POWER,
+        KeyEvent.KEYCODE_VOLUME_UP, KeyEvent.KEYCODE_VOLUME_DOWN, KeyEvent.KEYCODE_VOLUME_MUTE, KeyEvent.KEYCODE_MUTE,
+        KeyEvent.KEYCODE_CHANNEL_UP, KeyEvent.KEYCODE_CHANNEL_DOWN, KeyEvent.KEYCODE_PAGE_UP, KeyEvent.KEYCODE_PAGE_DOWN,
+        KeyEvent.KEYCODE_SEARCH, KeyEvent.KEYCODE_ASSIST, KeyEvent.KEYCODE_VOICE_ASSIST, KeyEvent.KEYCODE_APP_SWITCH,
+        KeyEvent.KEYCODE_TV_INPUT, KeyEvent.KEYCODE_TV, KeyEvent.KEYCODE_TV_SATELLITE, KeyEvent.KEYCODE_TV_ANTENNA_CABLE,
+        KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, KeyEvent.KEYCODE_MEDIA_PLAY, KeyEvent.KEYCODE_MEDIA_PAUSE, KeyEvent.KEYCODE_MEDIA_STOP,
+    ) + (KeyEvent.KEYCODE_0..KeyEvent.KEYCODE_9)
+
+    val NAMES: Map<Int, String> = mapOf(
+        KeyEvent.KEYCODE_PROG_RED to "الأحمر 🔴",
+        KeyEvent.KEYCODE_PROG_GREEN to "الأخضر 🟢",
+        KeyEvent.KEYCODE_PROG_YELLOW to "الأصفر 🟡",
+        KeyEvent.KEYCODE_PROG_BLUE to "الأزرق 🔵",
+        KeyEvent.KEYCODE_MEDIA_FAST_FORWARD to "التقديم ⏩",
+        KeyEvent.KEYCODE_MEDIA_REWIND to "الترجيع ⏪",
+        KeyEvent.KEYCODE_INFO to "Info",
+        KeyEvent.KEYCODE_CAPTIONS to "الترجمة CC",
+        KeyEvent.KEYCODE_BOOKMARK to "المفضلة",
+        KeyEvent.KEYCODE_GUIDE to "الدليل EPG",
+    )
 }

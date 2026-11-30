@@ -46,7 +46,8 @@ class AiClient(private val key: String) {
             append("2) Split it into short subtitle sentences with start and end time in seconds from the clip start.\n")
             append("3) Translate each sentence into $style. Keep names as they sound. Max ~42 characters per row, at most 2 rows.\n")
             append("4) If consecutive sentences are spoken by DIFFERENT people (question/answer, reply), start each of those translations with \"- \".\n")
-            append("5) Set \"ad\":true if this clip is NOT the programme itself: a commercial/advert, channel promo, trailer, sponsor or announcer message (product or brand names, prices, offers, phone numbers, websites, 'coming up', jingles).\n")
+            append("5) Set \"ad\":true ONLY if you are sure this clip is NOT the programme itself: a commercial/advert, channel promo, trailer, sponsor or announcer message (product or brand names, prices, offers, phone numbers, websites, 'coming up', jingles). ")
+            append("The programme's own narrator is NEVER an ad: documentary / nature / wildlife narration, news reports, and dialogue of a film or series stay \"ad\":false even when they name a place, an animal or the channel. When in doubt, \"ad\":false.\n")
             append("If there is no speech, return an empty list. Never invent words.\n")
             if (history.isNotEmpty()) {
                 append("Previous subtitle lines for context only (do not repeat them):\n")

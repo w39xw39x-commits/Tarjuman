@@ -47,7 +47,8 @@ class Pipeline(
     private var next = 0
     private val history = ArrayDeque<String>()
     private val langs = ArrayDeque<String>()
-    @Volatile private var prevAd = false
+    /** device time the current run of "ad" verdicts started (0 = not in an ad run) */
+    @Volatile private var adSince = 0L
     private val recent = ArrayDeque<Double>()
 
     /** Smoothed processing delay (speech end -> text ready). */
@@ -102,12 +103,21 @@ class Pipeline(
             if (spoken.isNotEmpty() && !stt.ad) { langs.addLast(spoken); while (langs.size > 8) langs.removeFirst() }
             d?.takeIf { it.value >= 4 }?.key
         }
-        val wasAd = prevAd; prevAd = stt.ad
-        // one 'ad' verdict alone is not enough (dialogue can mention products): two in a row
-        if ((stt.ad && wasAd) || (dominant != null && spoken.isNotEmpty() && spoken != dominant)) {
-            Log.i("TJSYNC", "skip ad=${stt.ad} lang=$spoken main=$dominant")
+        // ads in the middle of a programme are never translated, from their first clip on.
+        // But a programme is never one endless advert: after 4 minutes of non-stop "ad" verdicts
+        // the verdicts are wrong (e.g. a nature narrator taken for an announcer) and are ignored.
+        val tNow = SystemClock.elapsedRealtime()
+        val adRun = synchronized(this) {
+            if (stt.ad) { if (adSince == 0L) adSince = tNow } else adSince = 0L
+            if (adSince == 0L) 0L else tNow - adSince
+        }
+        val isAd = stt.ad && adRun < 4 * 60000L
+        if (isAd && adRun == 0L) ui.post { ui.removeCallbacksAndMessages(null); overlay?.hideSubtitle() } // ad starts: clear the screen
+        if (isAd || (dominant != null && spoken.isNotEmpty() && spoken != dominant)) {
+            Log.i("TJSYNC", "skip ad=${stt.ad} run=${adRun / 1000}s lang=$spoken main=$dominant heard=\"${stt.text.take(90)}\"")
             return emptyList()
         }
+        if (stt.ad) Log.i("TJSYNC", "ad verdicts for ${adRun / 1000}s: ignored, translating \"${stt.text.take(60)}\"")
         if (spoken == t.code || spoken == t.english.lowercase()) return emptyList()
 
         synchronized(this) {

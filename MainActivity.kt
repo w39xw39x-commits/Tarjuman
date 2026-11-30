@@ -626,16 +626,12 @@ class MainActivity : Activity() {
         val k = event.keyCode
         if (RemoteKeyService.learning) {
             if (event.action == KeyEvent.ACTION_UP) {
-                val reserved = setOf(KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_DPAD_UP,
-                    KeyEvent.KEYCODE_DPAD_DOWN, KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT,
-                    KeyEvent.KEYCODE_BACK, KeyEvent.KEYCODE_HOME, KeyEvent.KEYCODE_POWER,
-                    KeyEvent.KEYCODE_VOLUME_UP, KeyEvent.KEYCODE_VOLUME_DOWN)
-                if (k in reserved) {
+                if (k in Keys.SYSTEM) {
                     if (k == KeyEvent.KEYCODE_BACK) RemoteKeyService.learning = false
-                    else Toast.makeText(this, "هذا الزر للتنقل، اختر زراً آخر", Toast.LENGTH_SHORT).show()
+                    else Toast.makeText(this, "هذا زر خاص بالنظام (${Prefs.keyName(k)})، اختر زراً آخر", Toast.LENGTH_SHORT).show()
                 } else {
                     Prefs.setToggleKey(this, k); RemoteKeyService.learning = false
-                    Toast.makeText(this, "تم تعيين الزر: ${Prefs.keyName(k)}", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this, "زر الترجمة: ${Prefs.keyName(k)} · ضغطة واحدة تفتح الترجمة وتغلقها", Toast.LENGTH_LONG).show()
                 }
                 refresh()
             }

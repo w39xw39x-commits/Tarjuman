@@ -76,38 +76,23 @@ class RemoteKeyService : AccessibilityService() {
             return false
         }
 
-        if (event.keyCode != key) return false
+        // a system key (arrows, OK, back, volume...) is never taken, even if saved by an old version
+        if (event.keyCode != key || key in Keys.SYSTEM) return false
+        // the translation key is dedicated: the receiver never sees it, ONE press is the action
         if (down) {
             longFired = false
-            h.postDelayed(longPress, 1500)
+            h.postDelayed(longPress, 1200)
         } else {
             h.removeCallbacks(longPress)
-            val now = android.os.SystemClock.uptimeMillis()
             if (!longFired) {
-                if (now - firstTapAt < 550) {
-                    // double press = the action (single press is left to the receiver)
-                    firstTapAt = 0L
-                    if (Prefs.keyAction(this) == 1) panel?.show() else Toggle.toggle(this)
-                    // the receiver may have opened its own menu on the first press: close it
-                    if (foreignWindowAt > tapStartAt) h.postDelayed({ performGlobalAction(GLOBAL_ACTION_BACK) }, 120)
-                } else {
-                    firstTapAt = now; tapStartAt = now - 400
-                }
+                if (Prefs.keyAction(this) == 1) panel?.show() else Toggle.toggle(this)
             }
             longFired = false
         }
         return true
     }
 
-    private var firstTapAt = 0L
-    private var tapStartAt = 0L
-    @Volatile private var foreignWindowAt = 0L
-
-    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        val pkg = event?.packageName?.toString() ?: return
-        if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && pkg != packageName)
-            foreignWindowAt = android.os.SystemClock.uptimeMillis()
-    }
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
     override fun onInterrupt() {}
 
     override fun onDestroy() {

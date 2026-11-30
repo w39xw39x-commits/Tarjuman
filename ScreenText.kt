@@ -17,8 +17,9 @@ import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 
 /**
- * Reads text that the camera shows on purpose (a letter, a note, a phone message)
- * and hands it over for translation in the same subtitle spot.
+ * Reads large text that the programme shows on purpose (a caption naming a place or time,
+ * a title card) and hands it over for translation in the same subtitle spot.
+ * Small or unclear text is never translated.
  *
  * Looks at a small copy of the screen about once a second, entirely on the device.
  * Translates place / town / landmark captions and letters or messages shown in the scene.
@@ -99,6 +100,13 @@ class ScreenTextWatcher(
             if (bottom > 0.93f) continue
             val t = b.text.replace('\n', ' ').replace(Regex("\\s+"), " ").trim()
             if (t.count { it.isLetter() } < 4) continue                 // numbers, clocks, single letters
+            // ONLY large, clearly written text (a caption naming a place, a title card):
+            // each line at least ~4% of the screen height, and read with high confidence
+            val lines = b.lines
+            if (lines.isEmpty()) continue
+            val lineH = lines.mapNotNull { it.boundingBox?.height() }.sorted().let { if (it.isEmpty()) 0 else it[it.size / 2] }
+            if (lineH / H < MIN_LINE_HEIGHT) continue
+            if (lines.map { it.confidence }.average() < MIN_CONFIDENCE) continue
             val key = t.lowercase()
             seen.add(key)
             // must stay still in the same place for 2 looks (a ticker moves, a caption stays)
@@ -113,6 +121,13 @@ class ScreenTextWatcher(
             }
         }
         steady.keys.retainAll(seen)
+    }
+
+    private companion object {
+        /** smallest line height translated, as a share of the screen height (big captions only) */
+        const val MIN_LINE_HEIGHT = 0.04f
+        /** average OCR confidence of the lines (0..1): blurry or half-read text is skipped */
+        const val MIN_CONFIDENCE = 0.80
     }
 
     /** text -> (center x, center y, consecutive steady looks) */
