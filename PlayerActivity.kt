@@ -203,9 +203,11 @@ class PlayerActivity : Activity() {
         // listener side: speech -> segments -> translation, placed on the film timeline
         val seg = Segmenter(PLAYER_MODE) { pipeline?.submit(it) }
         segmenter = seg
-        adMarks.clear(); shownSpokenAt = -1L
+        adMarks.clear(); shownSpokenAt = -1L; frozenSince = 0L; holding = false
         pipeline = Pipeline(this, sink, cueSink = { cue -> ui.post { place(cue) } }, modeOverride = PLAYER_MODE,
-            adSink = { a, b -> ui.post { markAd(a, b) } })
+            adSink = { a, b -> ui.post { markAd(a, b) } },
+            // ready subtitle files appear with the delayed picture (measured lag, or the set delay until then)
+            displayDelayMs = { lag.lagMs.takeIf { it >= 0 } ?: delayMs })
         val meter = AudioLag().also { lag = it }      // a new channel: measure afresh
         val tap = PcmTap { f, n -> seg.push(f, n); meter.ahead(f, n) }
 
@@ -308,13 +310,70 @@ class PlayerActivity : Activity() {
             now + (m - (mediaNow(s) - Prefs.syncAdjustMs(this)))
         }
         if (now > at + 250) {
-            // arrived after its moment: the screen should wait a little longer next time (hidden tuning)
-            delayMs = min(12000L, delayMs + 1500L)
-            tee?.delayMs = delayMs
-            if (now - at > cue.spokenDur + 800) return   // far too late for this one
+            // arrived after its moment: the screen should wait a little longer next time (hidden
+            // tuning) - at most one step per 10 s, so one bad moment cannot push the picture to 12 s
+            if (now - lastGrowAt > 10000) {
+                lastGrowAt = now
+                delayMs = min(12000L, delayMs + 1500L)
+                tee?.delayMs = delayMs
+            }
+            if (now - at > cue.spokenDur + 800) {      // far too late for this one
+                android.util.Log.i("TJPLAY", "line dropped: ${now - at} ms late (lag=${lag.lagMs} delay=$delayMs) \"${cue.text.take(40)}\"")
+                return
+            }
         }
         val i = queue.indexOfFirst { it.first > at }
         if (i < 0) queue.add(at to cue) else queue.add(i, at to cue)
+    }
+
+    /** when the picture stopped (buffering on a slow connection, or held on purpose); 0 = moving */
+    private var frozenSince = 0L
+    val pictureMoving: Boolean get() = frozenSince == 0L
+
+    /**
+     * The subtitles follow the picture: while it is stopped nothing is shown, and when it moves
+     * again every waiting line (and the lag) is moved by exactly the time it was stopped, so the
+     * translation carries on in sync from where it was.
+     */
+    private fun followPicture(s: ExoPlayer, now: Long) {
+        val moving = s.isPlaying && s.playbackState == Player.STATE_READY
+        if (!moving) {
+            if (frozenSince == 0L) {
+                frozenSince = now
+                subView.visibility = View.INVISIBLE
+                ui.removeCallbacks(hideSub)
+            }
+            return
+        }
+        if (frozenSince != 0L) {
+            val stopped = now - frozenSince
+            frozenSince = 0L
+            for (i in queue.indices) queue[i] = (queue[i].first + stopped) to queue[i].second
+            lag.shiftBy(stopped)
+            if (stopped > 300) android.util.Log.i("TJPLAY", "picture stopped $stopped ms: subtitles paused and moved")
+        }
+    }
+
+    private var lastGrowAt = 0L
+    private var lastHoldAt = 0L
+    private var holding = false
+
+    /**
+     * When the connection drops, the listener stalls while the screen keeps playing from its
+     * buffer, so the gap between them collapses (seen: 9 s -> 0.3 s) and every translated line
+     * arrives after its moment. The moment the measured lag is clearly short, the picture is held
+     * for exactly the missing time, so the gap is back at once instead of after a minute of losses.
+     */
+    private fun keepDelay(s: ExoPlayer, now: Long) {
+        val measured = lag.lagMs
+        if (holding || measured < 0 || !s.isPlaying || now - lastHoldAt < 12000) return
+        val missing = delayMs - measured
+        if (missing < 2000) return
+        val hold = missing.coerceAtMost(9000L)
+        lastHoldAt = now; holding = true
+        s.pause()   // followPicture() moves the waiting lines and the lag by the time it stays paused
+        android.util.Log.i("TJPLAY", "gap collapsed (lag=${measured} ms, want $delayMs): holding the picture $hold ms")
+        ui.postDelayed({ holding = false; if (screen === s) s.play() }, hold)
     }
 
     private val tick = object : Runnable {
@@ -324,8 +383,9 @@ class PlayerActivity : Activity() {
                 val now = SystemClock.elapsedRealtime()
                 clock.addLast(now to mediaNow(a))
                 while (clock.size > 1200) clock.removeFirst()       // ~2 min at 100 ms
+                if (s != null) { followPicture(s, now); keepDelay(s, now) }
             }
-            if (s != null && subsOn) {
+            if (s != null && subsOn && pictureMoving) {
                 val m = SystemClock.elapsedRealtime()
                 while (queue.isNotEmpty() && queue.first().first <= m) {
                     val (start, cue) = queue.removeAt(0)
@@ -383,10 +443,49 @@ class PlayerActivity : Activity() {
     }
 
     private val sink = object : SubSink {
-        override fun show(text: String, durationMs: Long) { ui.post { showSub(text, durationMs) } }
+        // ready subtitle files too: nothing is shown while the picture is stopped
+        override fun show(text: String, durationMs: Long) { ui.post { if (pictureMoving) showSub(text, durationMs) } }
         override fun flash(text: String, durationMs: Long) { ui.post { showBanner(text, durationMs) } }
         override fun hideSubtitle() { ui.post { subView.visibility = View.INVISIBLE } }
         override fun restyle() { ui.post { SubStyle.apply(this@PlayerActivity, subView) } }
+        override fun card(poster: android.graphics.Bitmap?, title: String, info: String, durationMs: Long) {
+            ui.post { showCard(poster, title, info, durationMs) }
+        }
+    }
+
+    private var cardView: View? = null
+
+    /** Film / series recognised: poster, name and rating in the top corner for a few seconds. */
+    private fun showCard(poster: android.graphics.Bitmap?, title: String, info: String, durationMs: Long) {
+        val content = findViewById<FrameLayout>(android.R.id.content) ?: return
+        cardView?.let { content.removeView(it) }
+        val box = android.widget.LinearLayout(this).apply {
+            orientation = android.widget.LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(14f).toInt(), dp(12f).toInt(), dp(18f).toInt(), dp(12f).toInt())
+            background = GradientDrawable().apply { cornerRadius = dp(16f); setColor(0xD9101426.toInt()) }
+        }
+        if (poster != null) box.addView(android.widget.ImageView(this).apply {
+            setImageBitmap(poster); scaleType = android.widget.ImageView.ScaleType.CENTER_CROP
+        }, android.widget.LinearLayout.LayoutParams(dp(78f).toInt(), dp(116f).toInt()))
+        val texts = android.widget.LinearLayout(this).apply {
+            orientation = android.widget.LinearLayout.VERTICAL
+            setPadding(dp(14f).toInt(), 0, 0, 0)
+            addView(TextView(this@PlayerActivity).apply {
+                text = title; setTextColor(Color.WHITE); typeface = Typeface.DEFAULT_BOLD
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f); maxLines = 2
+            })
+            if (info.isNotBlank()) addView(TextView(this@PlayerActivity).apply {
+                text = info; setTextColor(0xFFFFC94A.toInt()); setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+                setPadding(0, dp(6f).toInt(), 0, 0)
+            })
+        }
+        box.addView(texts, android.widget.LinearLayout.LayoutParams(dp(300f).toInt(), WRAP_CONTENT))
+        content.addView(box, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.END).apply {
+            topMargin = dp(28f).toInt(); rightMargin = dp(28f).toInt(); leftMargin = dp(28f).toInt()
+        })
+        cardView = box
+        ui.postDelayed({ if (cardView === box) { content.removeView(box); cardView = null } }, durationMs)
     }
 
     private val hideBanner = Runnable { banner.visibility = View.INVISIBLE }

@@ -42,6 +42,12 @@ class AudioLag {
         private set
     private var pending: Long = -1L
 
+    /** The screen was held on purpose for [ms]: the lag is that much longer from now on. */
+    fun shiftBy(ms: Long) {
+        if (lagMs >= 0) lagMs += ms
+        pending = -1L
+    }
+
     fun ahead(frame: ShortArray, n: Int) = add(ahead, frame, n)
     fun screen(frame: ShortArray, n: Int) = add(screen, frame, n)
 

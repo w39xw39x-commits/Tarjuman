@@ -29,6 +29,9 @@ class AiClient(private val key: String) {
         private val coolUntil = java.util.concurrent.ConcurrentHashMap<String, Long>()
         private val keyIdx = java.util.concurrent.atomic.AtomicInteger(0)
         private val LATEX = Regex("""\\?b?egin\{[^}]*\}|\\?end\{[^}]*\}|\{[a-z]+\}""")
+        /** HTML entities the model sometimes leaks ("&nbsp;", or a cut "bsp;") */
+        private val ENTITY = Regex("""&?(?:nbsp|amp|quot|lt|gt|#\d+);|(?<!\p{L})bsp;""")
+        private val SPACES = Regex("""\s+""")
     }
     private val base = "https://generativelanguage.googleapis.com/v1beta/models/"
     @Volatile private var thinkingOff = false // current Flash-Lite answers fast without it
@@ -47,7 +50,8 @@ class AiClient(private val key: String) {
             append("3) Translate each sentence into $style. Keep names as they sound. Max ~42 characters per row, at most 2 rows.\n")
             append("4) If consecutive sentences are spoken by DIFFERENT people (question/answer, reply), start each of those translations with \"- \".\n")
             append("5) Set \"ad\":true ONLY if you are sure this clip is NOT the programme itself: a commercial/advert, channel promo, trailer, sponsor or announcer message (product or brand names, prices, offers, phone numbers, websites, 'coming up', jingles). ")
-            append("The programme's own narrator is NEVER an ad: documentary / nature / wildlife narration, news reports, and dialogue of a film or series stay \"ad\":false even when they name a place, an animal or the channel. When in doubt, \"ad\":false.\n")
+            append("The programme's own narrator is NEVER an ad: documentary / nature / wildlife narration, news reports, and dialogue of a film or series stay \"ad\":false even when they name a place, an animal or the channel. ")
+            append("A news presenter announcing the stories coming up in THIS bulletin (\"with much more ahead\", \"later in the programme\") is part of the programme: \"ad\":false, and so is a presenter opening or closing the show or thanking guests (\"we are out of time\", \"thank you for being with us\", \"that is the programme\"). Only a trailer for a DIFFERENT programme is a promo. When in doubt, \"ad\":false.\n")
             append("If there is no speech, return an empty list. Never invent words.\n")
             if (history.isNotEmpty()) {
                 append("Previous subtitle lines for context only (do not repeat them):\n")
@@ -66,7 +70,7 @@ class AiClient(private val key: String) {
         for (i in 0 until lines.length()) {
             val o = lines.optJSONObject(i) ?: continue
             val src = Filters.clean(o.optString("src")) ?: continue
-            val tr = o.optString("tr").replace(LATEX, "").trim().trim('"', '«', '»', '“', '”').trim()
+            val tr = o.optString("tr").replace(LATEX, "").replace(ENTITY, " ").replace(SPACES, " ").trim().trim('"', '«', '»', '“', '”').trim()
             if (tr.isEmpty()) continue
             val s = (o.optDouble("start", 0.0) * 1000).toLong().coerceAtLeast(0)
             val e = (o.optDouble("end", 0.0) * 1000).toLong().coerceAtLeast(s + 300)

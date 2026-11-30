@@ -38,6 +38,11 @@ class Pipeline(
      * still has the delayed picture to come, so it drops every waiting line from that stretch.
      */
     private val adSink: ((Long, Long) -> Unit)? = null,
+    /**
+     * Built-in player mode: how many ms after the listener hears a sound the viewer hears it
+     * (the measured picture delay). Ready subtitle files are shown that much later.
+     */
+    private val displayDelayMs: () -> Long = { 0L },
 ) {
     private val app = ctx.applicationContext
     private val ai = AiClient(Prefs.apiKey(app))
@@ -66,7 +71,7 @@ class Pipeline(
     @Volatile private var closed = false
 
     /** Ready-made subtitles in perfect sync, when the programme is recognised. */
-    private val sync = SubtitleSync(app, overlay, ai) {
+    private val sync = SubtitleSync(app, overlay, ai, displayDelayMs) {
         // the subtitle file owns the screen now: drop every live line still waiting
         ui.removeCallbacksAndMessages(null)
         overlay?.hideSubtitle()
@@ -132,6 +137,13 @@ class Pipeline(
         }
 
         if (cueSink != null) {
+            // ready subtitles + poster work in the player too: the file is shown with the picture delay
+            sync.observe(
+                stt.segs.map { it.text to (s.startMs + it.startMs) },
+                stt.language,
+                stt.segs.map { it.translated to (s.startMs + it.startMs) },
+            )
+            if (sync.showing || sync.inBreak) return emptyList()
             // player mode: no guessing, the player knows exactly when each sentence will be heard
             val out = ArrayList<Cue>()
             for (seg in stt.segs) out.add(Cue(seg.translated, s.startMs + seg.startMs.coerceAtMost(s.durMs), max(600L, seg.endMs - seg.startMs)))

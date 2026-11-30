@@ -33,6 +33,8 @@ class SubtitleSync(
     ctx: Context,
     private val overlay: SubSink?,
     private val ai: AiClient,
+    /** built-in player: the picture (and its sound) comes this many ms after the listener hears it */
+    private val displayDelayMs: () -> Long,
     /** called when a subtitle file takes over the screen (live lines must stop) */
     private val onTakeOver: () -> Unit,
 ) {
@@ -76,6 +78,7 @@ class SubtitleSync(
     private val deltas = ArrayList<Long>()
 
     val enabled: Boolean get() = key.isNotBlank() && Prefs.readySubs(app)
+    @Volatile private var toldOff = false
     val showing: Boolean get() = state == State.LOCKED && cues.isNotEmpty()
 
     /** An ad break (or pause) inside a recognised film: show nothing at all, wait for the film. */
@@ -91,14 +94,20 @@ class SubtitleSync(
      * @param heardTr the same sentences translated (for fine-tuning against an Arabic file)
      */
     fun observe(heard: List<Pair<String, Long>>, lang: String, heardTr: List<Pair<String, Long>>) {
-        if (!enabled || closed) return
+        if (!enabled) {
+            // say once why no film is ever recognised
+            if (!toldOff) { toldOff = true; Log.i("TJSYNC", "ready subtitles OFF: " + if (key.isBlank()) "no Wyzie key in this build" else "switched off in settings") }
+            return
+        }
+        if (closed) return
         val now = SystemClock.elapsedRealtime()
         if (showing) { fineTune(heardTr); checkExpected(heard, heardTr) }
 
         val best = heard
             .filter { it.first.split(' ').count { w -> w.length > 1 } >= 4 && it.first.length >= 16 }
             .maxByOrNull { it.first.length } ?: return
-        val every = when (state) { State.LOCKED -> 12000L; State.LOST -> 4000L; else -> 5000L }
+        // searching: look up a line every 3 s so a film is found quickly
+        val every = when (state) { State.LOCKED -> 12000L; State.LOST -> 4000L; else -> 3000L }
         if (now - lastQuoteAt < every) return
         lastQuoteAt = now
         io.execute { try { quote(best.first, best.second, lang) } catch (e: Exception) { Log.w("Tarjuman", "quote", e) } }
@@ -140,9 +149,12 @@ class SubtitleSync(
                 return
             }
             addCandidate(id, off, now)
-            if (!agreeing(id, off, now)) { if (state == State.LOCKED) onMiss(); return }
+            // a long line (8+ words) matching one film is specific enough on its own: no need to
+            // wait for a second line; a wrong lock is undone by the misses that follow
+            val strong = state == State.SEARCHING && line.split(' ').count { it.length > 1 } >= 8
+            if (!agreeing(id, off, now) && !strong) { if (state == State.LOCKED) onMiss(); return }
         }
-        // a new film / episode agreed by two lines: load its subtitles
+        // a new film / episode agreed by two lines (or one long line): load its subtitles
         load(id, imdb, season, episode, name, off, lang)
     }
 
@@ -262,7 +274,7 @@ class SubtitleSync(
     private val tick = object : Runnable {
         override fun run() {
             if (closed || state != State.LOCKED) { shownIdx = -1; return }
-            val v = SystemClock.elapsedRealtime() - offsetMs - Prefs.syncAdjustMs(app)
+            val v = SystemClock.elapsedRealtime() - offsetMs - Prefs.syncAdjustMs(app) - displayDelayMs().coerceAtLeast(0L)
             val list = cues
             val i = Srt.indexAt(list, v)
             if (i >= 0 && list[i].startMs <= v && v < list[i].endMs) {
