@@ -445,7 +445,7 @@ class MainActivity : Activity() {
 
     private fun onTile(key: String) {
         when (key) {
-            "lang" -> Prefs.setTargetIdx(this, (Prefs.targetIdx(this) + 1) % Config.TARGETS.size)
+            "lang" -> { pickLang("لغة الترجمة", Config.TARGETS, Prefs.targetIdx(this)) { Prefs.setTargetIdx(this, it) }; return }
             "sync", "font" -> { adjusting = if (adjusting == key) null else key }
             "color" -> { Prefs.setColorIdx(this, (Prefs.colorIdx(this) + 1) % Config.COLORS.size); OverlayHost.get(this)?.restyle() }
             "scene" -> Prefs.setScreenText(this, !Prefs.screenText(this))
@@ -541,7 +541,7 @@ class MainActivity : Activity() {
             val v = txt("", 15f, gold, 1); values[id] = v; r.addView(v)
             rows.addView(r, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dpi(8f) })
         }
-        row("source", "لغة الفيلم", R.drawable.ic_globe) { Prefs.setSourceIdx(this, (Prefs.sourceIdx(this) + 1) % Config.SOURCES.size) }
+        row("source", "لغة الفيلم", R.drawable.ic_globe) { pickLang("لغة الفيلم", Config.SOURCES, Prefs.sourceIdx(this)) { Prefs.setSourceIdx(this, it) } }
         row("mode", "الدقة والسرعة", R.drawable.ic_sync) { Prefs.setModeIdx(this, (Prefs.modeIdx(this) + 1) % Config.MODES.size) }
         row("ready", "ترجمة جاهزة للأفلام", R.drawable.ic_translate) { Prefs.setReadySubs(this, !Prefs.readySubs(this)) }
         row("a11y", "خدمة زر الريموت", R.drawable.ic_remote) { openA11y() }
@@ -582,6 +582,20 @@ class MainActivity : Activity() {
         sheet = null; sheetRefresh = null
         tileViews["more"]?.requestFocus()
         return true
+    }
+
+    /** A list to choose from (▲▼ then OK), instead of pressing OK again and again to cycle. */
+    private fun pickLang(title: String, langs: List<Lang>, current: Int, onPick: (Int) -> Unit) {
+        val labels = langs.map { it.label }.toTypedArray()
+        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle(title)
+            .setSingleChoiceItems(labels, current.coerceIn(0, labels.size - 1)) { d, which ->
+                onPick(which); d.dismiss()
+                refresh(); sheetRefresh?.invoke()
+                OverlayHost.get(this)?.restyle()
+            }
+            .setNegativeButton("رجوع", null)
+            .show()
     }
 
     private fun startLink() {

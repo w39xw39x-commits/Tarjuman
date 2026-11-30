@@ -48,11 +48,16 @@ object M3u {
 object Playlist {
     private fun file(c: Context) = File(c.filesDir, "playlist.m3u")
     @Volatile private var cache: List<Channel>? = null
+    /** which file the cache came from and when it was last changed: a newer file is read again */
+    @Volatile private var cacheStamp = ""
 
     fun channels(c: Context): List<Channel> {
-        cache?.let { return it }
         val f = file(c)
         val own = receiverFile()
+        val src = own ?: f
+        val stamp = "${src.path}|${src.lastModified()}|${src.length()}"
+        cache?.let { if (stamp == cacheStamp) return it }
+        cacheStamp = stamp
         val list = try {
             when {
                 own != null -> M3u.parse(own.readText())
