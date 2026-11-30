@@ -32,6 +32,12 @@ class CaptureService : Service() {
         const val EXTRA_DATA = "data"
         const val ACTION_STOP = "com.tarjuman.tv.STOP"
 
+        /** UNPROCESSED source on the ECHO_REFERENCE device = the receiver's output mix (tested on Tosmart) */
+        private const val SAT_SOURCE = 9
+        private const val SAT_DEVICE = 28
+        /** the output mix is quiet: boost before speech detection */
+        private const val SAT_GAIN = 4
+
         fun stop(c: Context) {
             c.stopService(Intent(c, CaptureService::class.java))
         }
@@ -77,11 +83,71 @@ class CaptureService : Service() {
                     .also { it.start() }
             } catch (_: Throwable) { null }
         }
-        if (startCapture(p)) {
-            overlay?.flash("✓ الترجمة مفعّلة  ←  ${Prefs.target(this).label}")
-        }
+        // Sound: the receiver's whole output through the shell (satellite channels included);
+        // if that route is not available, the sound of apps (IPTV players) as before.
+        Thread({
+            val viaShell = try { runShellAudio() } catch (e: Throwable) { android.util.Log.w("TJADB", "shell audio", e); false }
+            if (!viaShell && !stopping) {
+                android.util.Log.i("TJADB", "falling back to app sound capture")
+                if (startCapture(p)) overlay?.flash("✓ الترجمة مفعّلة  ←  ${Prefs.target(this).label}")
+            }
+        }, "tarjuman-audio").start()
         return START_NOT_STICKY
     }
+
+    @Volatile private var adb: AdbLocal.Conn? = null
+
+    /**
+     * Satellite + everything else: runs [ShellCapture] as the shell user through the receiver's own
+     * adbd and feeds its 16 kHz PCM to the pipeline. Returns false when this route cannot start
+     * (no adb port, key refused, no sound device); true once it ran (until translation stops).
+     */
+    private fun runShellAudio(): Boolean {
+        if (AdbLocal.available() == null) return false
+        val conn = AdbLocal.connect(this, onAskUser = {
+            overlay?.flash("على الشاشة: «السماح بتصحيح الأخطاء؟» ← اختر «السماح دائماً» ثم «موافق»", 15000)
+        }) ?: return false
+        adb = conn
+        val apk = applicationInfo.sourceDir
+        val cmd = "CLASSPATH=$apk app_process / com.tarjuman.tv.ShellCapture stream $SAT_SOURCE $SAT_DEVICE"
+        val seg = Segmenter(Prefs.mode(this)) { pipeline?.submit(it) }
+        val frame = ShortArray(320)
+        var fill = 0
+        var odd = -1                      // a byte left over from the previous chunk (-1 = none)
+        var got = 0L
+        var lastSound = SystemClock.elapsedRealtime()
+        var warned = false
+        // one 16-bit sample: boosted (the output mix is quiet), and a full 20 ms frame goes to the segmenter
+        fun put(sample: Int) {
+            frame[fill++] = (sample * SAT_GAIN).coerceIn(-32768, 32767).toShort()
+            if (fill < frame.size) return
+            seg.push(frame, fill); fill = 0
+            val now = SystemClock.elapsedRealtime()
+            if (seg.lastRms > 20) { lastSound = now; warned = false }
+            else if (!warned && now - lastSound > 15000) {
+                warned = true
+                overlay?.flash("لا يصل أي صوت من الرسيفر… ارفع صوت التلفزيون قليلاً", 5000)
+            }
+        }
+        overlay?.flash("✓ الترجمة مفعّلة (صوت الرسيفر)  ←  ${Prefs.target(this).label}")
+        try {
+            conn.exec(cmd, keepGoing = { !stopping }) { data, n ->
+                var i = 0
+                if (odd >= 0 && n > 0) { put((odd and 0xff) or (data[0].toInt() shl 8)); odd = -1; i = 1 }
+                while (i + 1 < n) { put((data[i].toInt() and 0xff) or (data[i + 1].toInt() shl 8)); i += 2 }
+                if (i < n) odd = data[i].toInt() and 0xff
+                got += n
+            }
+        } catch (e: Exception) {
+            if (!stopping) android.util.Log.w("TJADB", "stream ended: ${e.message}")
+        } finally {
+            conn.close(); adb = null
+        }
+        android.util.Log.i("TJADB", "shell audio ended after ${got / 32000} s")
+        // nothing came at all: this route does not work here, let the caller fall back
+        return got > 0 || stopping
+    }
+
 
     @SuppressLint("MissingPermission")
     private fun startCapture(p: MediaProjection): Boolean {
@@ -151,6 +217,7 @@ class CaptureService : Service() {
 
     override fun onDestroy() {
         stopping = true
+        adb?.close()   // closing the stream ends the shell capture process on the receiver
         try { record?.stop() } catch (_: Exception) { }
         try { worker?.join(400) } catch (_: Exception) { }
         try { record?.release() } catch (_: Exception) { }
