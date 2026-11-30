@@ -93,8 +93,11 @@ class PlayerActivity : Activity() {
 
     /** (device time, ahead-player media time) samples to place sentences on the film timeline */
     private val clock = ArrayDeque<Pair<Long, Long>>()
-    /** translated lines waiting for the screen to reach them, ordered by film time */
+    /** translated lines waiting for their moment, ordered by the DEVICE time they must appear */
     private val queue = ArrayList<Pair<Long, Cue>>()
+    /** real lag of the screen behind the listener, measured from the two players' sound */
+    @Volatile private var lag = AudioLag()
+    private var lagTimer: java.util.concurrent.ScheduledExecutorService? = null
     private var lastShownAt = 0L
 
     private fun dp(v: Float) = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, resources.displayMetrics)
@@ -154,8 +157,15 @@ class PlayerActivity : Activity() {
         super.onStart()
         active = this
         if (channels.isEmpty()) { status.text = "لا توجد قنوات — أضف قائمة القنوات من الإعدادات"; return }
+        // the old timing needed the manual +/- to compensate; the sound-measured timing does not
+        val sp = getSharedPreferences("tarjuman", MODE_PRIVATE)
+        if (!sp.getBoolean("sync_v2", false)) { Prefs.setSyncAdjustMs(this, 0L); sp.edit().putBoolean("sync_v2", true).apply() }
         play(index)
         ui.post(tick)
+        lagTimer = java.util.concurrent.Executors.newSingleThreadScheduledExecutor().also {
+            it.scheduleWithFixedDelay({ try { lag.update() } catch (e: Exception) { android.util.Log.w("TJLAG", "update", e) } },
+                3, 2, java.util.concurrent.TimeUnit.SECONDS)
+        }
         if (Prefs.screenText(this)) {
             val m = resources.displayMetrics
             watcher = try {
@@ -172,6 +182,7 @@ class PlayerActivity : Activity() {
         super.onStop()
         active = null
         ui.removeCallbacksAndMessages(null)
+        lagTimer?.shutdownNow(); lagTimer = null
         watcher?.stop(); watcher = null
         release()
         getSharedPreferences("tarjuman", MODE_PRIVATE).edit().putLong("player_delay", delayMs).apply()
@@ -193,7 +204,8 @@ class PlayerActivity : Activity() {
         val seg = Segmenter(PLAYER_MODE) { pipeline?.submit(it) }
         segmenter = seg
         pipeline = Pipeline(this, sink, cueSink = { cue -> ui.post { place(cue) } }, modeOverride = PLAYER_MODE)
-        val tap = PcmTap { f, n -> seg.push(f, n) }
+        val meter = AudioLag().also { lag = it }      // a new channel: measure afresh
+        val tap = PcmTap { f, n -> seg.push(f, n); meter.ahead(f, n) }
 
         val a = ExoPlayer.Builder(this, TapRenderersFactory(this, tap)).build()
         a.trackSelectionParameters = a.trackSelectionParameters.buildUpon()
@@ -201,7 +213,8 @@ class PlayerActivity : Activity() {
             .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
             .build()
         a.volume = 0f
-        val s = ExoPlayer.Builder(this).build()
+        // the screen player's sound is tapped too: comparing it with the listener's gives the exact lag
+        val s = ExoPlayer.Builder(this, TapRenderersFactory(this, PcmTap { f, n -> meter.screen(f, n) })).build()
         s.setVideoTextureView(texture)
         ahead = a; screen = s
 
@@ -275,19 +288,30 @@ class PlayerActivity : Activity() {
         return b.second + (t - b.first)
     }
 
-    /** A translated sentence arrives: put it on the film timeline, or tune the delay if it is late. */
+    /**
+     * A translated sentence arrives: work out the device time its words are heard on screen,
+     * or tune the delay if it is already late.
+     */
     private fun place(cue: Cue) {
-        val m = aheadMediaAt(cue.spokenAt) ?: return
-        val s = screen ?: return
-        val now = mediaNow(s) - Prefs.syncAdjustMs(this)
-        if (now > m + 250) {
+        val now = SystemClock.elapsedRealtime()
+        val measured = lag.lagMs
+        val at: Long = if (measured >= 0) {
+            // exact: the listener heard it at spokenAt, the screen plays that sound `lag` ms later
+            cue.spokenAt + measured + Prefs.syncAdjustMs(this)
+        } else {
+            // first seconds of a channel, before the sound comparison has locked: player positions
+            val m = aheadMediaAt(cue.spokenAt) ?: return
+            val s = screen ?: return
+            now + (m - (mediaNow(s) - Prefs.syncAdjustMs(this)))
+        }
+        if (now > at + 250) {
             // arrived after its moment: the screen should wait a little longer next time (hidden tuning)
             delayMs = min(12000L, delayMs + 1500L)
             tee?.delayMs = delayMs
-            if (now - m > cue.spokenDur + 800) return   // far too late for this one
+            if (now - at > cue.spokenDur + 800) return   // far too late for this one
         }
-        val i = queue.indexOfFirst { it.first > m }
-        if (i < 0) queue.add(m to cue) else queue.add(i, m to cue)
+        val i = queue.indexOfFirst { it.first > at }
+        if (i < 0) queue.add(at to cue) else queue.add(i, at to cue)
     }
 
     private val tick = object : Runnable {
@@ -299,7 +323,7 @@ class PlayerActivity : Activity() {
                 while (clock.size > 1200) clock.removeFirst()       // ~2 min at 100 ms
             }
             if (s != null && subsOn) {
-                val m = mediaNow(s) - Prefs.syncAdjustMs(this@PlayerActivity)
+                val m = SystemClock.elapsedRealtime()
                 while (queue.isNotEmpty() && queue.first().first <= m) {
                     val (start, cue) = queue.removeAt(0)
                     val late = m - start
