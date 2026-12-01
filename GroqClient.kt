@@ -115,6 +115,26 @@ class AiClient(private val key: String) {
         return if (json.optBoolean("subs", false)) json.optString("lang", "").lowercase().take(2) else ""
     }
 
+    /**
+     * The receiver's channel banner (JPEG of the bottom of the screen, shown after a zap):
+     * which channel, and which film / series is on now. Null when no banner is visible.
+     */
+    fun readBanner(jpeg: ByteArray, model: String): JSONObject? {
+        val prompt = "This image is the bottom of a TV screen. If it shows a satellite receiver's channel INFO BANNER " +
+            "(channel number and name, the programme on now with its times, the next programme), read it. " +
+            "Return JSON: {\"banner\":true|false,\"channel\":\"channel name\",\"now\":\"current programme exactly as written\"," +
+            "\"title\":\"only the film or series name, without episode / season / part words, in its ORIGINAL language and spelling if you know it (e.g. a Turkish series in Turkish)\"," +
+            "\"year\":0,\"season\":0,\"episode\":0,\"kind\":\"film|series|news|sport|kids|music|talk|other\"}. " +
+            "Episode words: Bölüm, Episode, Ep., الحلقة, Folge, Capítulo... If there is no such banner, return {\"banner\":false}."
+        val parts = JSONArray()
+            .put(JSONObject().put("inline_data", JSONObject()
+                .put("mime_type", "image/jpeg")
+                .put("data", Base64.encodeToString(jpeg, Base64.NO_WRAP))))
+            .put(JSONObject().put("text", prompt))
+        val json = generate(model, parts, 0.0)
+        return if (json.optBoolean("banner", false)) json else null
+    }
+
     /** Text the camera shows (letter, note, phone message). */
     fun translateScreen(text: String, target: Lang, model: String): String {
         val prompt = "This text appears ON SCREEN on a TV channel: a caption naming a place, town, landmark or person, " +

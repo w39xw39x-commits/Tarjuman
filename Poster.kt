@@ -38,6 +38,22 @@ object Poster {
         } catch (e: Exception) { android.util.Log.w("TJSYNC", "poster failed for $id: ${e.message}") }
     }
 
+    /**
+     * Card from details already known (receiver banner + IMDb search): no extra lookup.
+     * Shares the "not the same title twice within a minute" rule with [show].
+     */
+    fun card(sink: SubSink?, id: String, title: String, info: String, imageUrl: String?) {
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (sink == null) return
+        if (id == lastId && now - lastAt < 60000) return
+        lastId = id; lastAt = now
+        // IMDb serves posters at full size; ask for a small one
+        val small = imageUrl?.replace(Regex("""\._V1_.*\.jpg$"""), "._V1_QL75_UX300_.jpg")
+        val bmp = small?.let { image(it) }
+        sink.card(bmp, title, info, 8000)
+        android.util.Log.i("TJSYNC", "poster shown: $title ${if (bmp == null) "(no image)" else ""}")
+    }
+
     private fun open(u: String): HttpURLConnection = (URL(u).openConnection() as HttpURLConnection).apply {
         connectTimeout = 6000; readTimeout = 8000; instanceFollowRedirects = true
         setRequestProperty("User-Agent", "Tarjuman/1.0")

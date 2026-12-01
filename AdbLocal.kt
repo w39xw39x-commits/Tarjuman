@@ -90,6 +90,23 @@ object AdbLocal {
         override fun close() { try { sock.close() } catch (_: Exception) { } }
     }
 
+    /**
+     * Runs one short shell command on its own connection and returns its whole output
+     * (e.g. "screencap -p"), or null if the shell is not available. Never asks the user:
+     * the key must already be trusted (it is once satellite sound has run).
+     */
+    fun run(c: Context, command: String, maxBytes: Int = 6 * 1024 * 1024): ByteArray? {
+        if (available() == null) return null
+        val conn = connect(c, onAskUser = {}, approveMs = 1500) ?: return null
+        val out = java.io.ByteArrayOutputStream()
+        return try {
+            conn.exec(command, keepGoing = { out.size() < maxBytes }) { d, n -> out.write(d, 0, n) }
+            out.toByteArray()
+        } catch (e: Exception) {
+            Log.w(TAG, "run \"${command.take(40)}\": ${e.message}"); null
+        } finally { conn.close() }
+    }
+
     // ------------------------------------------------------------------ key
 
     private fun keyPair(c: Context): KeyPair {

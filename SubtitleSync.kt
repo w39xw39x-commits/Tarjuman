@@ -41,6 +41,8 @@ class SubtitleSync(
     companion object {
         @Volatile var current: SubtitleSync? = null
             private set
+        /** a 23.976 fps film on a 25 fps (PAL) channel runs this much faster */
+        private const val PAL = 25.0 / 23.976
     }
 
     enum class State { SEARCHING, LOCKED, LOST }
@@ -65,7 +67,17 @@ class SubtitleSync(
     @Volatile private var lostAt = 0L
     @Volatile private var needsTranslation = false
     private val translated = ConcurrentHashMap<Int, String>()
-    @Volatile private var offsetMs = 0L          // device time = film time + offset
+    @Volatile private var offsetMs = 0L          // film time = (device time - offset) x rate
+    /**
+     * Film ms per real ms. 1.0 = the channel plays the film at its own speed; 25/23.976 = a PAL
+     * (25 fps) channel playing a 23.976 fps film 4.3 % faster - common on satellite. Measured from
+     * two matched lines of the same film; without it the file drifts ~2.5 s per minute.
+     */
+    @Volatile private var rate = 1.0
+    /** matched (device time, film time) pairs per film, to measure [rate] */
+    private val matches = HashMap<String, ArrayList<Pair<Long, Long>>>()
+
+    private fun film(device: Long): Long = ((device - offsetMs) * rate).toLong()
     @Volatile private var lastConfirmAt = 0L
     @Volatile private var misses = 0
     @Volatile private var lastQuoteAt = 0L
@@ -81,6 +93,8 @@ class SubtitleSync(
     @Volatile private var toldOff = false
     /** the channel already shows subtitles: recognise the film (poster) but show no lines */
     @Volatile var silent = false
+    /** what the receiver's banner says is on (imdb[:season:episode]): one matching line is enough */
+    @Volatile var expected = ""
     val showing: Boolean get() = state == State.LOCKED && cues.isNotEmpty()
 
     /** An ad break (or pause) inside a recognised film: show nothing at all, wait for the film. */
@@ -127,11 +141,19 @@ class SubtitleSync(
         val season = top.optInt("season", 0)
         val episode = top.optInt("episode", 0)
         val id = if (season > 0 && episode > 0) "$imdb:$season:$episode" else imdb
-        val off = spokenAt - top.optLong("timeMs")
+        val timeMs = top.optLong("timeMs")
         val name = top.optString("title") + (if (season > 0) " S${season}E$episode" else "")
-        Log.i("TJSYNC", "quote hit $name id=$id off=$off state=$state")
 
+        var off: Long
+        var r: Double
         synchronized(this) {
+            r = measureRate(id, spokenAt, timeMs)
+            if (id == mediaId && r != rate) {
+                rate = r
+                Log.i("TJSYNC", "playback speed for $name: x${"%.4f".format(r)}")
+            }
+            off = spokenAt - (timeMs / r).toLong()
+            Log.i("TJSYNC", "quote hit $name id=$id off=$off state=$state")
             if (state == State.LOST && id == mediaId) {
                 // film is back after the break: resume at once with the new position
                 offsetMs = off; deltas.clear(); liveMiss = 0; misses = 0
@@ -156,11 +178,34 @@ class SubtitleSync(
             addCandidate(id, off, now)
             // a long line (8+ words) matching one film is specific enough on its own: no need to
             // wait for a second line; a wrong lock is undone by the misses that follow
-            val strong = state == State.SEARCHING && line.split(' ').count { it.length > 1 } >= 8
+            val strong = state == State.SEARCHING && (line.split(' ').count { it.length > 1 } >= 8 ||
+                // the receiver's banner already named this work
+                (expected.isNotEmpty() && (id == expected || imdb == expected.substringBefore(':'))))
             if (!agreeing(id, off, now) && !strong) { if (state == State.LOCKED) onMiss(); return }
         }
         // a new film / episode agreed by two lines (or one long line): load its subtitles
-        load(id, imdb, season, episode, name, off, lang)
+        load(id, imdb, season, episode, name, off, lang, r)
+    }
+
+    /**
+     * Speed of the broadcast against the film, from the first and the latest match of [id] at
+     * least 20 s of film apart. Snapped to the two speeds that exist (1.0 or 25/23.976); anything
+     * else (a bad match) keeps 1.0.
+     */
+    private fun measureRate(id: String, device: Long, filmMs: Long): Double {
+        val list = matches.getOrPut(id) { ArrayList() }
+        list.add(device to filmMs)
+        while (list.size > 8) list.removeAt(0)
+        if (matches.size > 6) matches.keys.filter { it != id && it != mediaId }.take(matches.size - 6).forEach { matches.remove(it) }
+        val first = list.first()
+        val dFilm = filmMs - first.second; val dDev = device - first.first
+        if (dFilm < 20000 || dDev <= 0) return if (id == mediaId) rate else 1.0
+        val r = dFilm.toDouble() / dDev
+        return when {
+            abs(r - PAL) < 0.012 -> PAL
+            abs(r - 1.0) < 0.012 -> 1.0
+            else -> if (id == mediaId) rate else 1.0
+        }
     }
 
     private fun confirm(now: Long) {
@@ -195,7 +240,7 @@ class SubtitleSync(
             val w = Srt.words(text)
             if (w.size < 3) continue
             any = true
-            val v = at - offsetMs
+            val v = film(at)
             var i = Srt.indexAt(list, v - 9000).coerceAtLeast(0)
             while (i < list.size && list[i].startMs <= v + 9000) {
                 if (Srt.similarity(w, Srt.words(list[i].text)) >= need) { hit = true; break }
@@ -218,12 +263,12 @@ class SubtitleSync(
 
     // ------------------------------------------------------------------ download
 
-    private fun load(id: String, imdb: String, season: Int, episode: Int, name: String, off: Long, srcLang: String) {
+    private fun load(id: String, imdb: String, season: Int, episode: Int, name: String, off: Long, srcLang: String, newRate: Double = 1.0) {
         if (silent) {
             // subtitled channel: the film is known, show its poster; no file, no translation needed
             synchronized(this) {
                 if (closed) return
-                mediaId = id; title = name; offsetMs = off
+                mediaId = id; title = name; offsetMs = off; rate = newRate
                 state = State.LOCKED; lastConfirmAt = SystemClock.elapsedRealtime(); misses = 0
             }
             Log.i("TJSYNC", "subtitled channel: recognised $name (poster only)")
@@ -248,7 +293,7 @@ class SubtitleSync(
             (if (translate) " (translated ahead)" else "") + (if (found.machine) " (machine-translated)" else ""))
         synchronized(this) {
             if (closed) return
-            mediaId = id; title = name; offsetMs = off
+            mediaId = id; title = name; offsetMs = off; rate = newRate
             cues = f; matchCues = match; needsTranslation = translate; translated.clear(); deltas.clear(); liveMiss = 0
             state = State.LOCKED; lastConfirmAt = SystemClock.elapsedRealtime(); misses = 0
         }
@@ -268,7 +313,7 @@ class SubtitleSync(
         if (needsTranslation) return
         val list = cues
         for ((tr, at) in heardTr) {
-            val v = at - offsetMs
+            val v = film(at)
             val words = Srt.words(tr)
             if (words.size < 3) continue
             var best = -1; var bestScore = 0.0
@@ -283,7 +328,7 @@ class SubtitleSync(
                     deltas.add(list[best].startMs - v)
                     if (deltas.size >= 3) {
                         val sorted = deltas.sorted(); val med = sorted[sorted.size / 2]
-                        if (sorted.count { abs(it - med) < 900 } >= 3 && abs(med) > 250) offsetMs -= med
+                        if (sorted.count { abs(it - med) < 900 } >= 3 && abs(med) > 250) offsetMs -= (med / rate).toLong()
                         deltas.clear()
                         lastConfirmAt = SystemClock.elapsedRealtime(); misses = 0
                     }
@@ -295,7 +340,7 @@ class SubtitleSync(
     private val tick = object : Runnable {
         override fun run() {
             if (closed || state != State.LOCKED) { shownIdx = -1; return }
-            val v = SystemClock.elapsedRealtime() - offsetMs - Prefs.syncAdjustMs(app) - displayDelayMs().coerceAtLeast(0L)
+            val v = film(SystemClock.elapsedRealtime() - Prefs.syncAdjustMs(app) - displayDelayMs().coerceAtLeast(0L))
             val list = cues
             val i = Srt.indexAt(list, v)
             if (i >= 0 && list[i].startMs <= v && v < list[i].endMs) {
@@ -340,12 +385,14 @@ class SubtitleSync(
         val B = SpeechActivity.BIN
         val maxShift = 60                                  // x 100 ms = 6 s
         // subtitle occupancy for film times covering every tested shift
-        val filmFrom = start * B - off - maxShift * B
+        val r = rate
+        val devFrom = start * B - off - maxShift * B   // device time (minus offset) of occ[0]
+        val filmFrom = (devFrom * r).toLong()
         val len = n + 2 * maxShift
         val occ = FloatArray(len)
         var ci = Srt.indexAt(list, filmFrom).coerceAtLeast(0)
         for (k in 0 until len) {
-            val ft = filmFrom + k * B
+            val ft = ((devFrom + k * B) * r).toLong()
             while (ci < list.size - 1 && list[ci].endMs < ft) ci++
             val c = list.getOrNull(ci)
             occ[k] = if (c != null && c.startMs <= ft && ft < c.endMs) 1f else 0f

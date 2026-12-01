@@ -81,6 +81,11 @@ class Pipeline(
         pool.execute { ai.warmUp() }
     }
 
+    /** the receiver's banner says this film / episode is on: ready subtitles lock onto it at the first match */
+    fun expectWork(imdb: String, season: Int, episode: Int) {
+        sync.expected = if (season > 0 && episode > 0) "$imdb:$season:$episode" else imdb
+    }
+
     // ------------------------------------------------------------------ channel already subtitled
 
     /** the picture already carries subtitles in the viewer's language: show nothing, poster only */

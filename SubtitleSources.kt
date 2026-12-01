@@ -10,6 +10,7 @@ import java.net.URLEncoder
 import java.nio.ByteBuffer
 import java.nio.charset.CodingErrorAction
 import java.util.zip.ZipInputStream
+import kotlin.math.abs
 
 /** A subtitle file that was downloaded, decoded and checked. */
 class FoundSubs(
@@ -38,6 +39,7 @@ class SubtitleSources(private val wyzieKey: String, private val subdlKey: String
         // 1) human subtitles in the viewer's language
         wyzie(imdb, season, episode, t)?.let { return it }
         subdl(imdb, season, episode, t)?.let { return it }
+        if (t == "ar") mora(imdb, season, episode, title)?.let { return it }
         // 2) the film's own language, translated a minute ahead
         if (srcLang.length == 2 && srcLang != t) {
             human(imdb, season, episode, srcLang)?.let { return FoundSubs(it.cues, true, it.source, it.machine) }
@@ -92,6 +94,60 @@ class SubtitleSources(private val wyzieKey: String, private val subdlKey: String
             return FoundSubs(cues, false, "SubDL", false)
         }
         return null
+    }
+
+    // ------------------------------------------------------------------ Mora (Arabic archive)
+
+    private val moraFile = Regex("""^(.*?)[.\s]((?:19|20)\d{2})[.\s](.*)\.srt$""", RegexOption.IGNORE_CASE)
+    private val episodeTag = Regex("""(?i)s0*(\d{1,2})e0*(\d{1,3})""")
+
+    /**
+     * archive.org/details/mora25r: ~13 000 human Arabic film subtitles, timed for 25 fps TV.
+     * Matched by title + year (from IMDb). Its times are put back on the film's own 23.976 fps
+     * timeline, like every other file (the player measures the channel's real speed).
+     */
+    private fun mora(imdb: String, season: Int, episode: Int, title: String): FoundSubs? {
+        val names = moraIndex() ?: return null
+        val year = imdbYear(imdb)
+        val want = norm(title.replace(Regex("""\s+S\d+E\d+$"""), ""))
+        if (want.isBlank()) return null
+        val name = names.firstOrNull { n ->
+            val m = moraFile.find(n) ?: return@firstOrNull false
+            if (norm(m.groupValues[1]).let { it.replace(episodeTag, "").trim() } != want) return@firstOrNull false
+            if (year > 0 && abs(m.groupValues[2].toInt() - year) > 1) return@firstOrNull false
+            val ep = episodeTag.find(n)
+            if (season > 0) ep != null && ep.groupValues[1].toInt() == season && ep.groupValues[2].toInt() == episode
+            else ep == null
+        } ?: return null
+        val bytes = getBytes("https://archive.org/download/mora25r/" + enc(name).replace("+", "%20")) ?: return null
+        val cues = SubText.read(bytes, "ar", season, episode) ?: return null
+        val k = 25.0 / 23.976
+        Log.i("Tarjuman", "Mora: $name")
+        return FoundSubs(cues.map { FileCue((it.startMs * k).toLong(), (it.endMs * k).toLong(), it.text) }, false, "Mora", false)
+    }
+
+    private fun norm(s: String) = s.lowercase().replace(Regex("""[^\p{L}\p{N}]+"""), " ").trim()
+
+    /** IMDb year of a title (its own search returns it), 0 if unknown */
+    private fun imdbYear(imdb: String): Int = try {
+        val j = JSONObject(getText("https://v3.sg.media-imdb.com/suggestion/x/$imdb.json") ?: "{}")
+        j.optJSONArray("d")?.optJSONObject(0)?.takeIf { it.optString("id") == imdb }?.optInt("y", 0) ?: 0
+    } catch (_: Exception) { 0 }
+
+    private companion object Mora {
+        @Volatile var index: List<String>? = null
+        @Volatile var indexAt = 0L
+    }
+
+    /** the archive's file list (once per day per app run) */
+    private fun moraIndex(): List<String>? {
+        val now = System.currentTimeMillis()
+        index?.let { if (now - indexAt < 24 * 3600_000L) return it }
+        val text = getText("https://archive.org/metadata/mora25r/files") ?: return index
+        val arr = try { JSONObject(text).optJSONArray("result") } catch (_: Exception) { null } ?: return index
+        val list = (0 until arr.length()).mapNotNull { arr.optJSONObject(it)?.optString("name") }.filter { it.endsWith(".srt", true) }
+        if (list.isNotEmpty()) { index = list; indexAt = now }
+        return index
     }
 
     // ------------------------------------------------------------------ SubtitleCat (machine-translated)

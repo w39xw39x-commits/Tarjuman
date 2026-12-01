@@ -49,6 +49,7 @@ class CaptureService : Service() {
     private var pipeline: Pipeline? = null
     private var overlay: SubtitleOverlay? = null
     private var screenWatcher: ScreenTextWatcher? = null
+    @Volatile private var nowPlaying: NowPlaying? = null
     @Volatile private var stopping = false
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -135,6 +136,10 @@ class CaptureService : Service() {
             }
         }
         overlay?.flash("✓ الترجمة مفعّلة (صوت الرسيفر)  ←  ${Prefs.target(this).label}")
+        // the shell is there: read the receiver's banner after every zap (poster + what to expect)
+        if (Prefs.readySubs(this)) nowPlaying = NowPlaying(this, overlay) { imdb, _, season, episode ->
+            pipeline?.expectWork(imdb, season, episode)
+        }.also { it.start() }
         try {
             conn.exec(cmd, keepGoing = { !stopping }) { data, n ->
                 var i = 0
@@ -227,6 +232,7 @@ class CaptureService : Service() {
         try { worker?.join(400) } catch (_: Exception) { }
         try { record?.release() } catch (_: Exception) { }
         screenWatcher?.stop()
+        nowPlaying?.close(); nowPlaying = null
         pipeline?.close()
         val wasRunning = running
         running = false
