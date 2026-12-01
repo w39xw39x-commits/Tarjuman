@@ -49,7 +49,7 @@ class SubtitleSync(
 
     private val app = ctx.applicationContext
     private val key = BuildConfig.WYZIE_KEY
-    private val sources = SubtitleSources(key, BuildConfig.SUBDL_KEY)
+    private val sources = SubtitleSources(key, BuildConfig.SUBDL_KEY, BuildConfig.OPENSUBTITLES_KEY, BuildConfig.SUBSOURCE_KEY)
     private val io = Executors.newSingleThreadExecutor()
     private val translator = Executors.newSingleThreadExecutor()
     private val ui = Handler(Looper.getMainLooper())

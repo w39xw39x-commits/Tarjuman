@@ -150,7 +150,9 @@ class AiClient(private val key: String) {
             "(channel number and name, the programme on now with its times, the next programme), read it. " +
             "Return JSON: {\"banner\":true|false,\"channel\":\"channel name\",\"now\":\"current programme exactly as written\"," +
             "\"title\":\"only the film or series name, without episode / season / part words, in its ORIGINAL language and spelling if you know it (e.g. a Turkish series in Turkish)\"," +
-            "\"year\":0,\"season\":0,\"episode\":0,\"kind\":\"film|series|news|sport|kids|music|talk|other\"}. " +
+            "\"year\":0,\"season\":0,\"episode\":0,\"kind\":\"film|series|news|sport|kids|music|talk|other\"," +
+            "\"country\":\"ISO 3166 code of the channel's country if you can tell (e.g. TR for a Turkish channel), else empty\"}. " +
+            "Use empty strings (never null) for anything not shown. " +
             "Episode words: Bölüm, Episode, Ep., الحلقة, Folge, Capítulo... If there is no such banner, return {\"banner\":false}."
         val parts = JSONArray()
             .put(JSONObject().put("inline_data", JSONObject()

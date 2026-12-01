@@ -32,13 +32,20 @@ class FoundSubs(
  * Every file is decoded with the right character set (many Arabic .srt files are Windows-1256,
  * not UTF-8) and checked to really be in the expected language before it is used.
  */
-class SubtitleSources(private val wyzieKey: String, private val subdlKey: String) {
+class SubtitleSources(
+    private val wyzieKey: String,
+    private val subdlKey: String,
+    private val openSubsKey: String = "",
+    private val subSourceKey: String = "",
+) {
 
     fun find(imdb: String, season: Int, episode: Int, title: String, target: Lang, srcLang: String): FoundSubs? {
         val t = target.code
         // 1) human subtitles in the viewer's language
         wyzie(imdb, season, episode, t)?.let { return it }
         subdl(imdb, season, episode, t)?.let { return it }
+        openSubtitles(imdb, season, episode, t)?.let { return it }
+        subSource(imdb, season, episode, t)?.let { return it }
         if (t == "ar") mora(imdb, season, episode, title)?.let { return it }
         // 2) the film's own language, translated a minute ahead
         if (srcLang.length == 2 && srcLang != t) {
@@ -51,6 +58,97 @@ class SubtitleSources(private val wyzieKey: String, private val subdlKey: String
     /** Human subtitles in one language only (no machine translation), or null. */
     fun human(imdb: String, season: Int, episode: Int, lang: String): FoundSubs? =
         wyzie(imdb, season, episode, lang) ?: subdl(imdb, season, episode, lang)
+            ?: openSubtitles(imdb, season, episode, lang) ?: subSource(imdb, season, episode, lang)
+
+    // ------------------------------------------------------------------ OpenSubtitles (own free key)
+
+    /**
+     * api.opensubtitles.com v1: search by IMDb id (parent id + season/episode for series),
+     * then POST /download for a one-time link. Free keys allow a few downloads a day.
+     */
+    private fun openSubtitles(imdb: String, season: Int, episode: Int, lang: String): FoundSubs? {
+        if (openSubsKey.isBlank()) return null
+        val num = imdb.removePrefix("tt").trimStart('0')
+        if (num.isEmpty()) return null
+        val q = if (season > 0) "parent_imdb_id=$num&season_number=$season&episode_number=$episode" else "imdb_id=$num"
+        val text = osCall("https://api.opensubtitles.com/api/v1/subtitles?$q&languages=$lang&order_by=download_count", null) ?: return null
+        val data = try { JSONObject(text).optJSONArray("data") } catch (_: Exception) { null } ?: return null
+        val list = (0 until data.length()).mapNotNull { data.optJSONObject(it)?.optJSONObject("attributes") }
+            .filter { !it.optBoolean("hearing_impaired", false) }
+            .sortedWith(compareBy<JSONObject> { if (it.optBoolean("machine_translated") || it.optBoolean("ai_translated")) 1 else 0 }
+                .thenByDescending { it.optInt("download_count") })
+        for (a in list.take(2)) {
+            val fileId = a.optJSONArray("files")?.optJSONObject(0)?.optLong("file_id") ?: continue
+            val dl = osCall("https://api.opensubtitles.com/api/v1/download", JSONObject().put("file_id", fileId).toString()) ?: continue
+            val link = try { JSONObject(dl).optString("link") } catch (_: Exception) { "" }
+            if (!link.startsWith("http")) { Log.i("Tarjuman", "OpenSubtitles: ${dl.take(120)}"); return null }   // daily limit
+            val cues = SubText.read(getBytes(link) ?: continue, lang, season, episode) ?: continue
+            val machine = a.optBoolean("machine_translated") || a.optBoolean("ai_translated")
+            return FoundSubs(cues, false, "OpenSubtitles", machine)
+        }
+        return null
+    }
+
+    private fun osCall(url: String, postJson: String?): String? = try {
+        val c = URL(url).openConnection() as HttpURLConnection
+        c.connectTimeout = 8000; c.readTimeout = 15000
+        c.setRequestProperty("Api-Key", openSubsKey)
+        c.setRequestProperty("User-Agent", "Tarjuman v1.0")
+        c.setRequestProperty("Accept", "application/json")
+        if (postJson != null) {
+            c.requestMethod = "POST"; c.doOutput = true
+            c.setRequestProperty("Content-Type", "application/json")
+            c.outputStream.use { it.write(postJson.toByteArray()) }
+        }
+        if (c.responseCode in 200..299) c.inputStream.bufferedReader().use { it.readText() }
+        else { Log.i("Tarjuman", "OpenSubtitles HTTP ${c.responseCode}"); null }
+    } catch (e: Exception) { Log.w("Tarjuman", "OpenSubtitles: ${e.message}"); null }
+
+    // ------------------------------------------------------------------ SubSource (own free key)
+
+    /**
+     * api.subsource.net/api/v1 with header X-API-Key: find the title by IMDb id (a series has one
+     * entry per season), list its subtitles in the language (by English name, e.g. "arabic"),
+     * download one (zip or srt).
+     */
+    private fun subSource(imdb: String, season: Int, episode: Int, lang: String): FoundSubs? {
+        if (subSourceKey.isBlank()) return null
+        val api = "https://api.subsource.net/api/v1"
+        val found = ssGet("$api/movies/search?searchType=imdb&imdb=${enc(imdb)}") ?: return null
+        val movies = try { JSONObject(found).optJSONArray("data") } catch (_: Exception) { null } ?: return null
+        val movie = (0 until movies.length()).mapNotNull { movies.optJSONObject(it) }.firstOrNull {
+            if (season > 0) it.optString("type").contains("series", true) && it.optInt("season", 0) == season
+            else !it.optString("type").contains("series", true)
+        } ?: return null
+        val movieId = movie.optString("movieId").ifBlank { movie.optString("id") }
+        if (movieId.isBlank()) return null
+        val language = java.util.Locale(lang).getDisplayLanguage(java.util.Locale.ENGLISH).lowercase()
+        val subs = ssGet("$api/subtitles?movieId=${enc(movieId)}&language=${enc(language)}&sort=popular&limit=30") ?: return null
+        val arr = try { JSONObject(subs).optJSONArray("data") } catch (_: Exception) { null } ?: return null
+        val ep = Regex("""(?i)s0*${season}e0*${episode}(?!\d)""")
+        val list = (0 until arr.length()).mapNotNull { arr.optJSONObject(it) }
+            .filter { !it.optBoolean("hearingImpaired", false) }
+            .filter { season == 0 || ep.containsMatchIn(it.optString("releaseInfo")) || it.optString("releaseInfo").isBlank() }
+        for (s in list.take(2)) {
+            val id = s.optString("subtitleId").ifBlank { s.optString("id") }
+            if (id.isBlank()) continue
+            val bytes = ssBytes("$api/subtitles/${enc(id)}/download") ?: continue
+            val cues = SubText.read(bytes, lang, season, episode) ?: continue
+            return FoundSubs(cues, false, "SubSource", false)
+        }
+        return null
+    }
+
+    private fun ssBytes(url: String): ByteArray? = try {
+        val c = URL(url).openConnection() as HttpURLConnection
+        c.connectTimeout = 8000; c.readTimeout = 15000
+        c.setRequestProperty("X-API-Key", subSourceKey)
+        c.setRequestProperty("User-Agent", "Tarjuman/1.0")
+        if (c.responseCode in 200..299) c.inputStream.use { it.readBytes() }
+        else { Log.i("Tarjuman", "SubSource HTTP ${c.responseCode} ${url.substringAfter("/v1").take(40)}"); null }
+    } catch (e: Exception) { Log.w("Tarjuman", "SubSource: ${e.message}"); null }
+
+    private fun ssGet(url: String): String? = ssBytes(url)?.toString(Charsets.UTF_8)
 
     // ------------------------------------------------------------------ Wyzie
 

@@ -69,14 +69,23 @@ class NowPlaying(
         val shot = BitmapFactory.decodeByteArray(png, 0, png.size) ?: return
         val jpeg = bannerJpeg(shot) ?: return
         val b = ai.readBanner(jpeg, Config.CHAT_MODEL) ?: run { Log.i(TAG, "no banner on screen"); return }
-        val channel = b.optString("channel"); val title = b.optString("title").trim()
-        val season = b.optInt("season", 0); val episode = b.optInt("episode", 0)
-        val kind = b.optString("kind")
-        Log.i(TAG, "banner: channel=\"$channel\" now=\"${b.optString("now")}\" title=\"$title\" S$season E$episode kind=$kind")
+        fun s(k: String) = b.optString(k).trim().takeUnless { it.equals("null", true) } ?: ""
+        val channel = s("channel")
+        var title = s("title")
+        var season = b.optInt("season", 0); var episode = b.optInt("episode", 0)
+        var kind = s("kind")
+        Log.i(TAG, "banner: channel=\"$channel\" now=\"${s("now")}\" title=\"$title\" S$season E$episode kind=$kind")
+        // no programme in the banner (IPTV channel, satellite channel without guide): free online guide
+        if (title.length < 2 && channel.isNotBlank()) {
+            EpgOnline.now(channel, s("country"))?.let { p ->
+                title = p.title; kind = p.kind; season = p.season; episode = p.episode
+            }
+        }
         val key = "$channel|$title|$season|$episode"
         if (key == lastKey) return
         lastKey = key
-        if (title.length < 2 || kind !in setOf("film", "series", "kids")) return   // news, sport, talk: no poster
+        // news, sport, talk shows: no poster ("any" = the guide gives no category: let IMDb decide)
+        if (title.length < 2 || kind !in setOf("film", "series", "kids", "any")) return
         val hit = imdb(title, kind, b.optInt("year", 0)) ?: run { Log.i(TAG, "\"$title\" not found on IMDb"); return }
         Log.i(TAG, "now playing: ${hit.title} (${hit.id})")
         val info = listOfNotNull(
@@ -112,7 +121,11 @@ class NowPlaying(
         val text = get("https://v3.sg.media-imdb.com/suggestion/x/$q.json") ?: return null
         val list = JSONObject(text).optJSONArray("d") ?: return null
         val items = (0 until list.length()).mapNotNull { list.optJSONObject(it) }.filter { it.optString("id").startsWith("tt") }
-        val want = if (kind == "film") setOf("movie", "tvMovie") else setOf("tvSeries", "tvMiniSeries")
+        val want = when (kind) {
+            "film" -> setOf("movie", "tvMovie")
+            "any" -> setOf("movie", "tvMovie", "tvSeries", "tvMiniSeries")
+            else -> setOf("tvSeries", "tvMiniSeries")
+        }
         val best = items.firstOrNull { it.optString("qid") in want && (year == 0 || it.optInt("y") == year) }
             ?: items.firstOrNull { it.optString("qid") in want } ?: items.firstOrNull() ?: return null
         return Hit(best.optString("id"), best.optString("l"), best.optInt("y", 0),
