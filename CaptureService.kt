@@ -136,8 +136,9 @@ class CaptureService : Service() {
             }
         }
         overlay?.flash("✓ الترجمة مفعّلة (صوت الرسيفر)  ←  ${Prefs.target(this).label}")
-        // the shell is there: read the receiver's banner after every zap (poster + what to expect)
-        if (Prefs.readySubs(this)) nowPlaying = NowPlaying(this, overlay) { imdb, _, season, episode ->
+        // the shell is there: read the receiver's banner after every zap (poster + what to expect).
+        // Always on: knowing what is playing does not depend on the "ready subtitles" option.
+        nowPlaying = NowPlaying(this, overlay) { imdb, _, season, episode ->
             pipeline?.expectWork(imdb, season, episode)
         }.also { it.start() }
         try {

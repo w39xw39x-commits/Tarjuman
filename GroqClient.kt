@@ -76,7 +76,33 @@ class AiClient(private val key: String) {
             val e = (o.optDouble("end", 0.0) * 1000).toLong().coerceAtLeast(s + 300)
             out.add(SttSeg(src, tr, s, e))
         }
-        return Stt(out, json.optString("lang", ""), json.optBoolean("ad", false))
+        val lang = json.optString("lang", "")
+        // the model sometimes hands back the original sentence instead of a translation (seen on a
+        // Turkish series): translate exactly those again in one batch; a line still untranslated is dropped
+        val bad = out.indices.filter { notTranslated(out[it], target, lang) }
+        if (bad.isNotEmpty()) {
+            val again = try { translateLines(bad.map { out[it].text }, target, FALLBACK) } catch (_: Exception) { emptyList() }
+            bad.forEachIndexed { k, i ->
+                val t = again.getOrNull(k)?.trim().orEmpty()
+                out[i] = out[i].copy(translated = t)
+            }
+            out.removeAll { notTranslated(it, target, lang) }
+        }
+        return Stt(out, lang, json.optBoolean("ad", false))
+    }
+
+    /** Is this "translation" really the original line (same text, or no letters of the target's script)? */
+    private fun notTranslated(s: SttSeg, target: Lang, spoken: String): Boolean {
+        if (s.translated.isBlank()) return true
+        if (spoken == target.code) return false
+        if (s.translated.equals(s.text, ignoreCase = true)) return true
+        val arabicScript = target.code in setOf("ar", "fa", "ur")
+        if (arabicScript) {
+            val letters = s.translated.count { it.isLetter() }
+            val arabic = s.translated.count { Character.UnicodeScript.of(it.code) == Character.UnicodeScript.ARABIC }
+            return letters > 0 && arabic * 2 < letters
+        }
+        return false
     }
 
     /** Several subtitle lines at once (for subtitle files in another language), kept 1:1. */
