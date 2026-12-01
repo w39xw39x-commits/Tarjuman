@@ -56,6 +56,19 @@ class Pipeline(
     private val dispatched = HashMap<Int, Long>()
     private var next = 0
     private val history = ArrayDeque<String>()
+    private val recentLines = ArrayDeque<Pair<String, Long>>()
+
+    private fun notRepeated(line: String): Boolean {
+        val k = line.lowercase().filter { it.isLetterOrDigit() }
+        if (k.isEmpty()) return false
+        val now = SystemClock.elapsedRealtime()
+        synchronized(recentLines) {
+            while (recentLines.isNotEmpty() && now - recentLines.first().second > 90000) recentLines.removeFirst()
+            if (recentLines.any { it.first == k }) { Log.i("TJSYNC", "repeat dropped: \"${line.take(40)}\""); return false }
+            recentLines.addLast(k to now)
+        }
+        return true
+    }
     private val langs = ArrayDeque<String>()
     /** the language of the last clip that did not sound like the programme (a switch needs two in a row) */
     @Volatile private var oddLang = ""
@@ -185,7 +198,10 @@ class Pipeline(
         val hint = source.takeIf { it.code != "auto" }?.english
             ?: known?.let { java.util.Locale(it).getDisplayLanguage(java.util.Locale.ENGLISH).takeIf { n -> n.isNotBlank() && n != it } }
         val ctxLines = synchronized(this) { history.toList().takeLast(3) }
-        val stt = ai.listen(Wav.encode(s.pcm), mode.sttModel, t, hint, ctxLines)
+        val raw = ai.listen(Wav.encode(s.pcm), mode.sttModel, t, hint, ctxLines)
+        // the listener sometimes hands back a line it was given as context (or invents the same line
+        // again from music): a translation already shown in the last 90 s is not shown again
+        val stt = raw.copy(segs = raw.segs.filter { notRepeated(it.translated) })
         if (stt.segs.isEmpty()) return emptyList()
 
         // Already in the viewer's language (e.g. Arabic film + Arabic target): nothing to do.
