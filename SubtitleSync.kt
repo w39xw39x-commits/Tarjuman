@@ -95,6 +95,8 @@ class SubtitleSync(
     @Volatile var silent = false
     /** what the receiver's banner says is on (imdb[:season:episode]): one matching line is enough */
     @Volatile var expected = ""
+    /** the title of [expected] (for messages) */
+    @Volatile var expectedTitle = ""
     val showing: Boolean get() = state == State.LOCKED && cues.isNotEmpty()
 
     /** An ad break (or pause) inside a recognised film: show nothing at all, wait for the film. */
@@ -116,8 +118,15 @@ class SubtitleSync(
             return
         }
         if (closed) return
+        // the banner / guide named the work: fetch its file now and find the place by on-device speech
+        val e = expected
+        if (state == State.SEARCHING && !silent && e.isNotEmpty() && e != huntedFor && lang.length == 2 && VoskModels.has(lang)) {
+            huntedFor = e
+            io.execute { try { prepareHunt(e, lang) } catch (ex: Exception) { Log.w("Tarjuman", "hunt", ex) } }
+        }
         val now = SystemClock.elapsedRealtime()
-        if (showing) { fineTune(heardTr); checkExpected(heard, heardTr) }
+        // the on-device recogniser keeps the file on the voices: Gemini timings would only blur it
+        if (showing) { if (now - lastSpeechAt > 30000) fineTune(heardTr); checkExpected(heard, heardTr) }
 
         val best = heard
             .filter { it.first.split(' ').count { w -> w.length > 1 } >= 4 && it.first.length >= 16 }
@@ -275,25 +284,33 @@ class SubtitleSync(
             Thread { Poster.show(overlay, id, name) }.start()
             return
         }
-        val target = Prefs.target(app)
-        // several sites, best first; each file decoded and checked to really be in that language
-        val found = sources.find(imdb, season, episode, name, target, srcLang) ?: run {
+        val (found, match) = fetch(imdb, season, episode, name, srcLang) ?: run {
             // recognised but no subtitle file anywhere: still show what is playing
             Log.i("TJSYNC", "recognised $name, no subtitle file found")
             Thread { Poster.show(overlay, id, name) }.start()
             return
         }
-        val f = found.cues
-        val translate = found.needsTranslation
-        // original-language lines of the same film, only to recognise ad breaks quickly
-        val match: List<FileCue> = if (!translate && srcLang.length == 2 && srcLang != target.code)
+        install(id, name, off, newRate, srcLang, found, match)
+    }
+
+    /** The viewer's subtitle file (several sites, best first) + the film-language lines to follow the speech with. */
+    private fun fetch(imdb: String, season: Int, episode: Int, name: String, srcLang: String): Pair<FoundSubs, List<FileCue>>? {
+        val target = Prefs.target(app)
+        val found = sources.find(imdb, season, episode, name, target, srcLang) ?: return null
+        val match: List<FileCue> = if (!found.needsTranslation && srcLang.length == 2 && srcLang != target.code)
             sources.human(imdb, season, episode, srcLang)?.cues ?: emptyList()
         else emptyList()
+        return found to match
+    }
+
+    private fun install(id: String, name: String, off: Long, newRate: Double, srcLang: String, found: FoundSubs, match: List<FileCue>) {
+        val f = found.cues
+        val translate = found.needsTranslation
         Log.i("TJSYNC", "subtitles from ${found.source}" +
             (if (translate) " (translated ahead)" else "") + (if (found.machine) " (machine-translated)" else ""))
         synchronized(this) {
             if (closed) return
-            mediaId = id; title = name; offsetMs = off; rate = newRate
+            mediaId = id; title = name; offsetMs = off; rate = newRate; hunt = null
             cues = f; matchCues = match; needsTranslation = translate; translated.clear(); deltas.clear(); liveMiss = 0
             state = State.LOCKED; lastConfirmAt = SystemClock.elapsedRealtime(); misses = 0
         }
@@ -304,6 +321,84 @@ class SubtitleSync(
         val pid = id; val pname = name
         Thread { Poster.show(overlay, pid, pname) }.start()
         startTicker()
+        // follow the voices on the device from now on (film-language lines only)
+        startSpeech(srcLang, if (match.isNotEmpty()) match else if (translate) f else emptyList(), id)
+    }
+
+    // ------------------------------------------------------------------ on-device speech sync
+
+    private class Hunt(val id: String, val name: String, val lang: String, val found: FoundSubs, val match: List<FileCue>)
+    @Volatile private var hunt: Hunt? = null
+    @Volatile private var huntedFor = ""
+    @Volatile private var speech: SpeechSync? = null
+    @Volatile private var speechId = ""
+    @Volatile private var lastSpeechAt = 0L
+
+    /**
+     * The receiver's banner / the guide named the work: fetch its subtitles right away and let the
+     * on-device recogniser find where in the file the programme is ("hunt") - no quote needed.
+     */
+    private fun prepareHunt(e: String, lang: String) {
+        val p = e.split(':')
+        val imdb = p[0]; val season = p.getOrNull(1)?.toIntOrNull() ?: 0; val episode = p.getOrNull(2)?.toIntOrNull() ?: 0
+        val name = expectedTitle.ifBlank { imdb } + if (season > 0) " S${season}E$episode" else ""
+        val (found, match) = fetch(imdb, season, episode, name, lang) ?: run { Log.i("TJSYNC", "hunt: no subtitle file for $name"); return }
+        val list = if (match.isNotEmpty()) match else if (found.needsTranslation) found.cues else emptyList()
+        if (list.isEmpty()) { Log.i("TJSYNC", "hunt: no $lang lines of $name to follow the speech with"); return }
+        synchronized(this) {
+            if (closed || state != State.SEARCHING || expected != e) return
+            hunt = Hunt(e, name, lang, found, match)
+        }
+        Log.i("TJSYNC", "hunt: listening for $name in its $lang subtitles")
+        startSpeech(lang, list, e)
+    }
+
+    private fun startSpeech(lang: String, list: List<FileCue>, id: String) {
+        if (speechId == id && speech != null) return
+        speech?.close(); speech = null; speechId = ""
+        if (list.isEmpty() || !VoskModels.has(lang)) return
+        speechId = id
+        speech = SpeechSync(app, lang, list,
+            hint = { if (state == State.LOCKED && mediaId == id) film(SystemClock.elapsedRealtime()) else -1L },
+        ) { dev, filmMs, votes, heard -> onSpeech(id, dev, filmMs, votes, heard) }.also { it.start() }
+    }
+
+    /** words just recognised on the device were found in the file at [filmMs] */
+    private fun onSpeech(id: String, dev: Long, filmMs: Long, votes: Int, heard: String) {
+        if (closed) return
+        val now = SystemClock.elapsedRealtime()
+        var start: Hunt? = null
+        var resume = false
+        val off: Long
+        val r: Double
+        synchronized(this) {
+            r = measureRate(id, dev, filmMs)
+            if (id == mediaId && r != rate) { rate = r; Log.i("TJSYNC", "playback speed (speech): x${"%.4f".format(r)}") }
+            off = dev - (filmMs / r).toLong()
+            Log.i("TJSYNC", "speech: \"$heard\" film=${filmMs / 1000}s off=$off votes=$votes state=$state")
+            lastSpeechAt = now
+            val h = hunt
+            when {
+                h != null && h.id == id && state == State.SEARCHING -> {
+                    addCandidate(id, off, now)
+                    if (votes >= 3 || agreeing(id, off, now)) { start = h; hunt = null }
+                }
+                id != mediaId -> {}
+                state == State.LOCKED -> {
+                    if (abs(off - offsetMs) < 4000) { offsetMs = (offsetMs + off) / 2; deltas.clear(); confirm(now) }
+                    else { addCandidate(id, off, now); if (agreeing(id, off, now)) { offsetMs = off; deltas.clear(); confirm(now) } }
+                }
+                state == State.LOST -> {
+                    addCandidate(id, off, now)
+                    if (votes >= 3 || agreeing(id, off, now)) {
+                        offsetMs = off; deltas.clear(); liveMiss = 0; misses = 0
+                        lastConfirmAt = now; state = State.LOCKED; lockedAt = now; resume = true
+                    }
+                }
+            }
+        }
+        start?.let { install(it.id, it.name, off, r, it.lang, it.found, it.match) }
+        if (resume) { Log.i("TJSYNC", "speech: back in the film"); onTakeOver(); startTicker() }
     }
 
     // ------------------------------------------------------------------ fine tuning & display
@@ -356,7 +451,7 @@ class SubtitleSync(
             }
             if (needsTranslation && !silent) translateAhead(list, v)
             val now = SystemClock.elapsedRealtime()
-            if (now - lastAlignAt > 8000 && now - lockedAt > 25000) {
+            if (now - lastAlignAt > 8000 && now - lockedAt > 25000 && now - lastSpeechAt > 30000) {
                 lastAlignAt = now
                 io.execute { try { autoAlign() } catch (e: Exception) { Log.w("Tarjuman", "align", e) } }
             }
@@ -436,6 +531,7 @@ class SubtitleSync(
 
     fun close() {
         closed = true
+        speech?.close(); speech = null
         ui.removeCallbacksAndMessages(null)
         io.shutdownNow(); translator.shutdownNow()
         if (current === this) current = null

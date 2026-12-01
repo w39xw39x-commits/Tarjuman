@@ -50,6 +50,7 @@ class Segmenter(private val mode: Mode, private val emit: (Segment) -> Unit) {
         noise = noise.coerceIn(25.0, 2500.0)
         val now = SystemClock.elapsedRealtime()
         SpeechActivity.add(now, speech)
+        SpeechTap.sink?.invoke(frame, n, now)   // on-device speech sync (when a subtitle file is followed)
 
         if (!active) {
             pre.addLast(Triple(frame, rms, speech))

@@ -84,7 +84,8 @@ class Pipeline(
     }
 
     /** the receiver's banner says this film / episode is on: ready subtitles lock onto it at the first match */
-    fun expectWork(imdb: String, season: Int, episode: Int) {
+    fun expectWork(imdb: String, title: String, season: Int, episode: Int) {
+        sync.expectedTitle = title
         sync.expected = if (season > 0 && episode > 0) "$imdb:$season:$episode" else imdb
     }
 
