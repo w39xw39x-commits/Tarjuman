@@ -70,7 +70,6 @@ object Config {
         "ذهبي" to 0xFFFFC94A.toInt(),
     )
 
-    val KEY_ACTIONS = listOf("تشغيل/إيقاف الترجمة", "فتح اللوحة السريعة")
 
     const val CHAT_MODEL = "gemini-flash-lite-latest"
 }
@@ -107,16 +106,13 @@ object Prefs {
     fun setFaceIdx(c: Context, v: Int) = sp(c).edit().putInt("face", v).apply()
     fun colorIdx(c: Context) = sp(c).getInt("color", 0).coerceIn(0, Config.COLORS.size - 1)
     fun setColorIdx(c: Context, v: Int) = sp(c).edit().putInt("color", v).apply()
-    /** 0 = short press toggles subtitles, 1 = short press opens the quick panel. */
-    fun keyAction(c: Context) = sp(c).getInt("kact", 0).coerceIn(0, Config.KEY_ACTIONS.size - 1)
-    fun setKeyAction(c: Context, v: Int) = sp(c).edit().putInt("kact", v).apply()
 
     fun screenText(c: Context) = sp(c).getBoolean("stext3", true) // place names / captions in the scene
     fun setScreenText(c: Context, v: Boolean) = sp(c).edit().putBoolean("stext3", v).apply()
 
     /** Use ready-made subtitle files (perfect sync) when the programme is recognised. */
-    fun readySubs(c: Context) = sp(c).getBoolean("ready2", true)
-    fun setReadySubs(c: Context, v: Boolean) = sp(c).edit().putBoolean("ready2", v).apply()
+    /** Ready (human) subtitles are always searched: when none is found live translation simply goes on. */
+    @Suppress("UNUSED_PARAMETER") fun readySubs(c: Context) = true
 
     /** Fine sync from the remote (+/-), in ms. Positive = subtitles later. */
     fun syncAdjustMs(c: Context) = sp(c).getLong("adj", 0L)

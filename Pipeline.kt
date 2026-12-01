@@ -57,6 +57,8 @@ class Pipeline(
     private var next = 0
     private val history = ArrayDeque<String>()
     private val langs = ArrayDeque<String>()
+    /** the language of the last clip that did not sound like the programme (a switch needs two in a row) */
+    @Volatile private var oddLang = ""
     /** device time the current run of "ad" verdicts started (0 = not in an ad run) */
     @Volatile private var adSince = 0L
     private val recent = ArrayDeque<Double>()
@@ -176,7 +178,11 @@ class Pipeline(
         }
 
         val t = target
+        // "auto": once the programme's language is known, tell the listener (short clips are often
+        // mislabelled - Turkish heard as French / Spanish / Persian - and then wrongly skipped)
+        val known = synchronized(this) { langs.groupingBy { it }.eachCount().maxByOrNull { it.value }?.takeIf { it.value >= 4 }?.key }
         val hint = source.takeIf { it.code != "auto" }?.english
+            ?: known?.let { java.util.Locale(it).getDisplayLanguage(java.util.Locale.ENGLISH).takeIf { n -> n.isNotBlank() && n != it } }
         val ctxLines = synchronized(this) { history.toList().takeLast(3) }
         val stt = ai.listen(Wav.encode(s.pcm), mode.sttModel, t, hint, ctxLines)
         if (stt.segs.isEmpty()) return emptyList()
@@ -200,13 +206,29 @@ class Pipeline(
         }
         val isAd = stt.ad && adRun < 4 * 60000L
         if (isAd && adRun == 0L) ui.post { ui.removeCallbacksAndMessages(null); overlay?.hideSubtitle() } // ad starts: clear the screen
-        if (isAd || (dominant != null && spoken.isNotEmpty() && spoken != dominant)) {
+        // a clip "in another language" is only a switch (local ads) when it really is one: its text is
+        // written in that language's script (not "Torarek skandalımı düşün" labelled Arabic) and it is
+        // either a full sentence or the second such clip in a row. A short odd clip is most often the
+        // programme's own language mislabelled, and is translated.
+        val switched = if (dominant != null && spoken.isNotEmpty() && spoken != dominant && scriptFits(spoken, stt.text)) {
+            val words = stt.text.split(Regex("""\s+""")).count { w -> w.any { it.isLetter() } }
+            val sure = words >= 6 || oddLang == spoken
+            oddLang = spoken
+            sure
+        } else { oddLang = ""; false }
+        // text in neither the programme's script nor the claimed one (Korean "heard" on a Turkish
+        // series): invented from noise or music, never shown
+        val junk = !switched && dominant != null && spoken.isNotEmpty() && spoken != dominant &&
+            !scriptFits(spoken, stt.text) && !scriptFits(dominant, stt.text)
+        if (isAd || switched || junk) {
             Log.i("TJSYNC", "skip ad=${stt.ad} run=${adRun / 1000}s lang=$spoken main=$dominant heard=\"${stt.text.take(90)}\"")
             adSink?.invoke(s.startMs, s.endMs)
             return emptyList()
         }
         if (stt.ad) Log.i("TJSYNC", "ad verdicts for ${adRun / 1000}s: ignored, translating \"${stt.text.take(60)}\"")
-        if (spoken == t.code || spoken == t.english.lowercase()) return emptyList()
+        // a mislabelled clip of the programme counts as the programme's language
+        val lang = if (dominant != null && spoken != dominant && !switched) dominant else spoken
+        if (lang == t.code || lang == t.english.lowercase()) return emptyList()
         if (subtitled) {
             // the picture has its own subtitles: only recognise the film (for its poster), show nothing
             sync.observe(stt.segs.map { it.text to (s.startMs + it.startMs) }, stt.language,
@@ -254,6 +276,25 @@ class Pipeline(
     }
 
     /** Two short dialogue lines spoken back-to-back are shown together, like cinema subtitles. */
+    /** Is [text] written in the script of [lang]? (unknown languages: yes) */
+    private fun scriptFits(lang: String, text: String): Boolean {
+        val want = when (lang) {
+            "ar", "fa", "ur", "ps", "ku" -> Character.UnicodeScript.ARABIC
+            "ko" -> Character.UnicodeScript.HANGUL
+            "ja" -> null
+            "zh" -> Character.UnicodeScript.HAN
+            "ru", "uk", "bg", "sr", "kk" -> Character.UnicodeScript.CYRILLIC
+            "el" -> Character.UnicodeScript.GREEK
+            "he" -> Character.UnicodeScript.HEBREW
+            "hi", "mr", "ne" -> Character.UnicodeScript.DEVANAGARI
+            "th" -> Character.UnicodeScript.THAI
+            else -> Character.UnicodeScript.LATIN
+        } ?: return true
+        val letters = text.filter { it.isLetter() }
+        if (letters.isEmpty()) return true
+        return letters.count { Character.UnicodeScript.of(it.code) == want } * 2 >= letters.length
+    }
+
     private fun mergeDialogue(cues: List<Cue>): List<Cue> {
         val out = ArrayList<Cue>()
         var i = 0

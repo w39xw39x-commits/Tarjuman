@@ -511,7 +511,7 @@ class MainActivity : Activity() {
             }, LinearLayout.LayoutParams(dpi(if (sel) 22f else 18f), dpi(if (sel) 22f else 18f)).apply { marginEnd = dpi(7f) })
         }
         footer.text = "الإصدار ${BuildConfig.VERSION_NAME}   ·   زر الترجمة: ${Prefs.keyName(Prefs.toggleKey(this))}\n" +
-            "ضغطة مطوّلة على زر الترجمة = اللوحة السريعة   ·   SAT = تبديل المصدر"
+            "ضغطة مطوّلة على زر الترجمة = الإعدادات   ·   SAT = تبديل المصدر"
         sheetRefresh?.invoke()
     }
 
@@ -546,10 +546,8 @@ class MainActivity : Activity() {
         }
         row("source", "لغة الفيلم", R.drawable.ic_globe) { pickLang("لغة الفيلم", Config.SOURCES, Prefs.sourceIdx(this)) { Prefs.setSourceIdx(this, it) } }
         row("mode", "الدقة والسرعة", R.drawable.ic_sync) { Prefs.setModeIdx(this, (Prefs.modeIdx(this) + 1) % Config.MODES.size) }
-        row("ready", "ترجمة جاهزة للأفلام", R.drawable.ic_translate) { Prefs.setReadySubs(this, !Prefs.readySubs(this)) }
         row("a11y", "خدمة زر الريموت", R.drawable.ic_remote) { openA11y() }
         row("key", "زر الترجمة في الريموت", R.drawable.ic_remote) { learnKey() }
-        row("kact", "عند الضغط على الزر", R.drawable.ic_remote) { Prefs.setKeyAction(this, (Prefs.keyAction(this) + 1) % Config.KEY_ACTIONS.size) }
         row("iptv", "قائمة IPTV من الجوال", R.drawable.ic_list) { startLink() }
         row("overlay", "العرض فوق التطبيقات", R.drawable.ic_screen) {
             try { startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))) } catch (_: Exception) { }
@@ -567,10 +565,8 @@ class MainActivity : Activity() {
         sheetRefresh = {
             values["source"]?.text = Prefs.source(this).label
             values["mode"]?.text = Prefs.mode(this).label
-            values["ready"]?.text = if (Prefs.readySubs(this)) "تعمل" else "متوقفة"
             values["a11y"]?.text = if (RemoteKeyService.isEnabled(this)) "مفعّلة ✓" else "فعّلها"
             values["key"]?.text = if (RemoteKeyService.learning) "اضغط الزر…" else Prefs.keyName(Prefs.toggleKey(this))
-            values["kact"]?.text = Config.KEY_ACTIONS[Prefs.keyAction(this)]
             values["iptv"]?.text = Playlist.channels(this).size.let { if (it > 0) "$it قناة" else "إضافة" }
             values["overlay"]?.text = if (Settings.canDrawOverlays(this)) "مسموح ✓" else "اختياري"
             values["version"]?.text = BuildConfig.VERSION_NAME

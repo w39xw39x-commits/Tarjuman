@@ -125,7 +125,7 @@ class SubtitleOverlay(private val ctx: Context, private val type: Int) : SubSink
         } catch (_: Exception) { }
     } }
 
-    /** Re-style the visible line right away (used by the quick panel). */
+    /** Re-style the visible line right away (after a style change). */
     override fun restyle() { main.post { sub?.let { applyStyle(it) } } }
 
     override fun flash(text: String, durationMs: Long) { main.post {

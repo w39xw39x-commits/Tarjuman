@@ -12,9 +12,8 @@ import android.view.accessibility.AccessibilityEvent
 import android.widget.Toast
 
 /**
- * Listens for ONE remote key (chosen by the user). From the settings the user picks
- * what a short press does: subtitles on/off, or the quick style panel.
- * A long press always does the other one.
+ * Listens for ONE remote key (chosen by the user): a short press turns subtitles on/off,
+ * a long press opens Tarjuman (its settings); back returns to the channel.
  * Also hosts the subtitle overlay, which needs no extra permission here.
  */
 class RemoteKeyService : AccessibilityService() {
@@ -33,17 +32,21 @@ class RemoteKeyService : AccessibilityService() {
         private set
     private val h = Handler(Looper.getMainLooper())
     private var longFired = false
-    var panel: QuickPanel? = null
-        private set
     private val longPress = Runnable {
         longFired = true
-        if (Prefs.keyAction(this) == 0) panel?.show() else Toggle.toggle(this)
+        openSettings()
+    }
+
+    private fun openSettings() {
+        try {
+            startActivity(Intent(this, MainActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP))
+        } catch (_: Exception) { }
     }
 
     override fun onServiceConnected() {
         instance = this
         overlay = SubtitleOverlay(this, WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY)
-        panel = QuickPanel(this) { overlay }
         h.postDelayed(updateCheck, 20000)
     }
 
@@ -55,26 +58,13 @@ class RemoteKeyService : AccessibilityService() {
         }
     }
 
-    private var swallowUpOf = -1
-
     override fun onKeyEvent(event: KeyEvent): Boolean {
         if (learning) return false
         val key = Prefs.toggleKey(this)
         val down = event.action == KeyEvent.ACTION_DOWN
 
-        // finish a press that was already consumed (e.g. the press that closed the panel)
-        if (!down && event.keyCode == swallowUpOf) { swallowUpOf = -1; return true }
         // holding the subtitle key auto-repeats: ignore repeats entirely
         if (event.keyCode == key && event.repeatCount > 0) return true
-
-        val p = panel
-        if (p != null && p.isShown && !(event.keyCode == key && !down && longFired)) {
-            if (p.onKey(event, key)) {
-                if (down) swallowUpOf = event.keyCode
-                return true
-            }
-            return false
-        }
 
         // a system key (arrows, OK, back, volume...) is never taken, even if saved by an old version
         if (event.keyCode != key || key in Keys.SYSTEM) return false
@@ -85,7 +75,7 @@ class RemoteKeyService : AccessibilityService() {
         } else {
             h.removeCallbacks(longPress)
             if (!longFired) {
-                if (Prefs.keyAction(this) == 1) panel?.show() else Toggle.toggle(this)
+                Toggle.toggle(this)
             }
             longFired = false
         }
@@ -98,7 +88,6 @@ class RemoteKeyService : AccessibilityService() {
     override fun onDestroy() {
         instance = null
         h.removeCallbacksAndMessages(null)
-        panel?.hide()
         overlay?.detach()
         overlay = null
         super.onDestroy()

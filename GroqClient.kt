@@ -94,9 +94,10 @@ class AiClient(private val key: String) {
     /** Is this "translation" really the original line (same text, or no letters of the target's script)? */
     private fun notTranslated(s: SttSeg, target: Lang, spoken: String): Boolean {
         if (s.translated.isBlank()) return true
-        if (spoken == target.code) return false
-        if (s.translated.equals(s.text, ignoreCase = true)) return true
         val arabicScript = target.code in setOf("ar", "fa", "ur")
+        // the label can be wrong (Turkish clip labelled Arabic): for Arabic-script targets the script decides
+        if (spoken == target.code && (!arabicScript || s.text.count { Character.UnicodeScript.of(it.code) == Character.UnicodeScript.ARABIC } * 2 >= s.text.count { it.isLetter() })) return false
+        if (s.translated.equals(s.text, ignoreCase = true)) return true
         if (arabicScript) {
             val letters = s.translated.count { it.isLetter() }
             val arabic = s.translated.count { Character.UnicodeScript.of(it.code) == Character.UnicodeScript.ARABIC }
