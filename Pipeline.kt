@@ -229,6 +229,7 @@ class Pipeline(
         // the verdicts are wrong (e.g. a nature narrator taken for an announcer) and are ignored.
         val tNow = SystemClock.elapsedRealtime()
         val adWords = stt.text.split(Regex("""\s+""")).count { w -> w.any { it.isLetter() } }
+        val explicitAdCue = Regex("""(?i)(www\.|\.com\b|\.it\b|\.tr\b|%|€|\$|promo|offer|discount|pubblicit|sponsor|202[6-9])""").containsMatchIn(stt.text)
         val (adRun, confirmedAd) = synchronized(this) {
             if (stt.ad) {
                 adStreak++
@@ -238,11 +239,11 @@ class Pipeline(
                 adSince = 0L
             }
             val run = if (adSince == 0L) 0L else tNow - adSince
-            // Require 2 consecutive ad verdicts (or a very long explicit ad clip) to avoid false drops
-            run to (stt.ad && (adStreak >= 2 || adWords >= 10))
+            // Block immediately on explicit commercial cues or 2 consecutive ad clips; protect short drama/nature lines
+            run to (stt.ad && (adStreak >= 2 || adWords >= 8 || explicitAdCue))
         }
         val isAd = confirmedAd && adRun < 4 * 60000L
-        if (isAd && adStreak == 2) ui.post { ui.removeCallbacksAndMessages(null); overlay?.hideSubtitle() }
+        if (isAd && adStreak <= 2) ui.post { ui.removeCallbacksAndMessages(null); overlay?.hideSubtitle() }
         // Skip only confirmed adverts (2+ consecutive ad verdicts) or clear target-language speech.
         // Never drop a foreign clip just because Swedish was mislabelled Danish or a guest on BBC
         // News spoke another language!
@@ -398,15 +399,16 @@ class Pipeline(
             }
         }
         for ((idx, c) in merged.withIndex()) {
-            var at = c.spokenAt + shift
+            // In live overlay/satellite mode, never artificially hold back a ready subtitle beyond 250 ms
+            var at = min(c.spokenAt + shift, now + 250L)
             if (at < now) at = now
             if (now - (c.spokenAt + c.spokenDur) > 13000) continue
             synchronized(this) {
-                val minGap = 900L
+                val minGap = 850L
                 if (at < lastCueAt + minGap) at = lastCueAt + minGap
                 lastCueAt = at
             }
-            val nextAt = merged.getOrNull(idx + 1)?.let { max(it.spokenAt + shift, at + 900L) }
+            val nextAt = merged.getOrNull(idx + 1)?.let { max(min(it.spokenAt + shift, now + 250L), at + 850L) }
             val minRead = 1100L + c.text.length * 36L
             var dur = max(c.spokenDur + 550, minRead)
             if (nextAt != null) dur = min(dur, max(nextAt - at - 40, 850L))

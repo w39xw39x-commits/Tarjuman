@@ -49,9 +49,9 @@ object Config {
     )
 
     val MODES = listOf(
-        Mode("سريع (تأخير أقل)", 700, 2600, 220, "gemini-flash-lite-latest"),
-        Mode("متوازن (موصى به)", 900, 3200, 260, "gemini-flash-lite-latest"),
-        Mode("دقيق جداً", 1200, 4200, 340, "gemini-flash-latest"),
+        Mode("سريع (تأخير أقل)", 450, 1500, 170, "gemini-flash-lite-latest"),
+        Mode("متوازن (موصى به)", 600, 2000, 200, "gemini-flash-lite-latest"),
+        Mode("دقيق جداً", 1000, 3200, 280, "gemini-flash-latest"),
     )
 
     val FONT_SIZES = listOf(20, 24, 28, 32, 36, 42, 48)
