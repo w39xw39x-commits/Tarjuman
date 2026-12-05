@@ -141,21 +141,36 @@ class CaptureService : Service() {
         nowPlaying = NowPlaying(this, overlay) { imdb, title, season, episode ->
             pipeline?.expectWork(imdb, title, season, episode)
         }.also { it.start() }
-        try {
-            conn.exec(cmd, keepGoing = { !stopping }) { data, n ->
-                var i = 0
-                if (odd >= 0 && n > 0) { put((odd and 0xff) or (data[0].toInt() shl 8)); odd = -1; i = 1 }
-                while (i + 1 < n) { put((data[i].toInt() and 0xff) or (data[i + 1].toInt() shl 8)); i += 2 }
-                if (i < n) odd = data[i].toInt() and 0xff
-                got += n
+        // Auto-reconnect loop: if the local shell audio pipe ever drops on a satellite channel,
+        // reconnect smoothly within 1 s so satellite subtitles never permanently die!
+        var activeConn: AdbLocal.Conn? = conn
+        while (!stopping) {
+            val c = activeConn ?: AdbLocal.connect(this, onAskUser = {}, approveMs = 5000)
+            if (c == null) {
+                if (got == 0L) break
+                try { Thread.sleep(1500) } catch (_: InterruptedException) { break }
+                continue
             }
-        } catch (e: Exception) {
-            if (!stopping) android.util.Log.w("TJADB", "stream ended: ${e.message}")
-        } finally {
-            conn.close(); adb = null
+            adb = c
+            activeConn = null
+            try {
+                c.exec(cmd, keepGoing = { !stopping }) { data, n ->
+                    var i = 0
+                    if (odd >= 0 && n > 0) { put((odd and 0xff) or (data[0].toInt() shl 8)); odd = -1; i = 1 }
+                    while (i + 1 < n) { put((data[i].toInt() and 0xff) or (data[i + 1].toInt() shl 8)); i += 2 }
+                    if (i < n) odd = data[i].toInt() and 0xff
+                    got += n
+                }
+            } catch (e: Exception) {
+                if (!stopping) android.util.Log.w("TJADB", "stream ended (reconnecting): ${e.message}")
+            } finally {
+                c.close(); adb = null
+            }
+            if (got == 0L || stopping) break
+            odd = -1; fill = 0
+            try { Thread.sleep(800) } catch (_: InterruptedException) { break }
         }
         android.util.Log.i("TJADB", "shell audio ended after ${got / 32000} s")
-        // nothing came at all: this route does not work here, let the caller fall back
         return got > 0 || stopping
     }
 

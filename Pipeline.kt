@@ -49,7 +49,7 @@ class Pipeline(
     private val target: Lang get() = Prefs.target(app)
     private val source = Prefs.source(app)
     private val mode = modeOverride ?: Prefs.mode(app)
-    private val pool = Executors.newFixedThreadPool(3)
+    private val pool = Executors.newFixedThreadPool(4)
     private val ui = Handler(Looper.getMainLooper())
 
     private val results = HashMap<Int, List<Cue>>()
@@ -58,13 +58,21 @@ class Pipeline(
     private val history = ArrayDeque<String>()
     private val recentLines = ArrayDeque<Pair<String, Long>>()
 
+    /**
+     * Suppresses hallucination loops (same sentence repeated back-to-back) without deleting
+     * natural repeated words in real dialogue ("نعم", "أبلة", "ماذا؟").
+     */
     private fun notRepeated(line: String): Boolean {
         val k = line.lowercase().filter { it.isLetterOrDigit() }
         if (k.isEmpty()) return false
         val now = SystemClock.elapsedRealtime()
+        val windowMs = if (k.length <= 16) 4000L else 12000L
         synchronized(recentLines) {
-            while (recentLines.isNotEmpty() && now - recentLines.first().second > 90000) recentLines.removeFirst()
-            if (recentLines.any { it.first == k }) { Log.i("TJSYNC", "repeat dropped: \"${line.take(40)}\""); return false }
+            while (recentLines.isNotEmpty() && now - recentLines.first().second > 15000L) recentLines.removeFirst()
+            if (recentLines.any { it.first == k && now - it.second < windowMs }) {
+                Log.i("TJSYNC", "repeat dropped: \"${line.take(40)}\"")
+                return false
+            }
             recentLines.addLast(k to now)
         }
         return true
@@ -74,6 +82,8 @@ class Pipeline(
     @Volatile private var oddLang = ""
     /** device time the current run of "ad" verdicts started (0 = not in an ad run) */
     @Volatile private var adSince = 0L
+    /** consecutive ad verdicts required before suppressing subtitles (prevents single-clip false positives) */
+    @Volatile private var adStreak = 0
     private val recent = ArrayDeque<Double>()
 
     /** Smoothed processing delay (speech end -> text ready). */
@@ -178,7 +188,8 @@ class Pipeline(
 
     private fun process(s: Segment): List<Cue> {
         val now = SystemClock.elapsedRealtime()
-        if (closed || now < pausedUntil || now - s.endMs > 9000) return emptyList()
+        val maxAge = if (cueSink != null) maxOf(13000L, displayDelayMs() + 3500L) else 9500L
+        if (closed || now < pausedUntil || now - s.endMs > maxAge) return emptyList()
         // subtitled channel and the film is already known: nothing to listen for, save the quota
         if (subtitled && sync.state != SubtitleSync.State.SEARCHING) return emptyList()
         // a ready subtitle file is on screen: it needs no live translation, only a check now and
@@ -217,35 +228,34 @@ class Pipeline(
         // But a programme is never one endless advert: after 4 minutes of non-stop "ad" verdicts
         // the verdicts are wrong (e.g. a nature narrator taken for an announcer) and are ignored.
         val tNow = SystemClock.elapsedRealtime()
-        val adRun = synchronized(this) {
-            if (stt.ad) { if (adSince == 0L) adSince = tNow } else adSince = 0L
-            if (adSince == 0L) 0L else tNow - adSince
+        val adWords = stt.text.split(Regex("""\s+""")).count { w -> w.any { it.isLetter() } }
+        val (adRun, confirmedAd) = synchronized(this) {
+            if (stt.ad) {
+                adStreak++
+                if (adSince == 0L) adSince = tNow
+            } else {
+                adStreak = 0
+                adSince = 0L
+            }
+            val run = if (adSince == 0L) 0L else tNow - adSince
+            // Require 2 consecutive ad verdicts (or a very long explicit ad clip) to avoid false drops
+            run to (stt.ad && (adStreak >= 2 || adWords >= 10))
         }
-        val isAd = stt.ad && adRun < 4 * 60000L
-        if (isAd && adRun == 0L) ui.post { ui.removeCallbacksAndMessages(null); overlay?.hideSubtitle() } // ad starts: clear the screen
-        // a clip "in another language" is only a switch (local ads) when it really is one: its text is
-        // written in that language's script (not "Torarek skandalımı düşün" labelled Arabic) and it is
-        // either a full sentence or the second such clip in a row. A short odd clip is most often the
-        // programme's own language mislabelled, and is translated.
-        val switched = if (dominant != null && spoken.isNotEmpty() && spoken != dominant && scriptFits(spoken, stt.text)) {
-            val words = stt.text.split(Regex("""\s+""")).count { w -> w.any { it.isLetter() } }
-            val sure = words >= 6 || oddLang == spoken
-            oddLang = spoken
-            sure
-        } else { oddLang = ""; false }
-        // text in neither the programme's script nor the claimed one (Korean "heard" on a Turkish
-        // series): invented from noise or music, never shown
-        val junk = !switched && dominant != null && spoken.isNotEmpty() && spoken != dominant &&
+        val isAd = confirmedAd && adRun < 4 * 60000L
+        if (isAd && adStreak == 2) ui.post { ui.removeCallbacksAndMessages(null); overlay?.hideSubtitle() }
+        // Skip only confirmed adverts (2+ consecutive ad verdicts) or clear target-language speech.
+        // Never drop a foreign clip just because Swedish was mislabelled Danish or a guest on BBC
+        // News spoke another language!
+        val isTargetScript = spoken == t.code && scriptFits(t.code, stt.text)
+        val junk = dominant != null && spoken.isNotEmpty() && spoken != dominant &&
             !scriptFits(spoken, stt.text) && !scriptFits(dominant, stt.text)
-        if (isAd || switched || junk) {
-            Log.i("TJSYNC", "skip ad=${stt.ad} run=${adRun / 1000}s lang=$spoken main=$dominant heard=\"${stt.text.take(90)}\"")
+        if (isAd || junk) {
+            Log.i("TJSYNC", "skip ad=${stt.ad} streak=$adStreak run=${adRun / 1000}s lang=$spoken main=$dominant heard=\"${stt.text.take(90)}\"")
             adSink?.invoke(s.startMs, s.endMs)
             return emptyList()
         }
-        if (stt.ad) Log.i("TJSYNC", "ad verdicts for ${adRun / 1000}s: ignored, translating \"${stt.text.take(60)}\"")
-        // a mislabelled clip of the programme counts as the programme's language
-        val lang = if (dominant != null && spoken != dominant && !switched) dominant else spoken
-        if (lang == t.code || lang == t.english.lowercase()) return emptyList()
+        if (stt.ad) Log.i("TJSYNC", "ad single/long ignored (streak=$adStreak): translating \"${stt.text.take(60)}\"")
+        if (isTargetScript || (spoken == t.english.lowercase() && scriptFits(t.code, stt.text))) return emptyList()
         if (subtitled) {
             // the picture has its own subtitles: only recognise the film (for its poster), show nothing
             sync.observe(stt.segs.map { it.text to (s.startMs + it.startMs) }, stt.language,
@@ -265,7 +275,7 @@ class Pipeline(
                 stt.language,
                 stt.segs.map { it.translated to (s.startMs + it.startMs) },
             )
-            if (sync.showing || sync.inBreak) return emptyList()
+            if (sync.showing) return emptyList()
             // player mode: no guessing, the player knows exactly when each sentence will be heard
             val out = ArrayList<Cue>()
             for (seg in stt.segs) out.add(Cue(seg.translated, s.startMs + seg.startMs.coerceAtMost(s.durMs), max(600L, seg.endMs - seg.startMs)))
@@ -280,8 +290,8 @@ class Pipeline(
             stt.segs.map { it.translated to (s.startMs + it.startMs) },
         )
         // a subtitle file is following the programme: it is already on time, live lines would only lag
-        if (sync.showing || sync.inBreak) return emptyList()
-        if (SystemClock.elapsedRealtime() - s.endMs > 10000) return emptyList()
+        if (sync.showing) return emptyList()
+        if (SystemClock.elapsedRealtime() - s.endMs > 12000) return emptyList()
 
         val cues = ArrayList<Cue>()
         for (seg in stt.segs) {
@@ -364,27 +374,50 @@ class Pipeline(
     }
 
     /**
-     * Places each cue at (spoken time + constant delay). Because the delay is the same for
-     * every line, the subtitles follow the actors' rhythm exactly, just shifted slightly.
+     * Places each cue at (spoken time + constant delay).
+     * For rapid speech (e.g. BBC News), guarantees readable pacing (>= 900 ms per line) and
+     * merges ultra-short consecutive fragments into a clean 2-line caption so nothing flashes away!
      */
     private fun schedule(cues: List<Cue>) {
         val now = SystemClock.elapsedRealtime()
         val shift = synchronized(this) { delayMs.toLong() }
-        for ((idx, c) in cues.withIndex()) {
+        // Merge rapid consecutive short lines so fast news anchors stay 100% readable
+        val merged = ArrayList<Cue>()
+        var i = 0
+        while (i < cues.size) {
+            val a = cues[i]
+            val b = cues.getOrNull(i + 1)
+            if (b != null && !a.text.contains('\n') && !b.text.contains('\n') &&
+                a.text.length + b.text.length <= 78 &&
+                (b.spokenAt - a.spokenAt) < 1300L
+            ) {
+                merged.add(Cue(a.text + "\n" + b.text, a.spokenAt, max(1200L, (b.spokenAt + b.spokenDur) - a.spokenAt)))
+                i += 2
+            } else {
+                merged.add(a); i++
+            }
+        }
+        for ((idx, c) in merged.withIndex()) {
             var at = c.spokenAt + shift
-            if (at < now) at = now                        // late: show immediately
-            if (now - (c.spokenAt + c.spokenDur) > 11000) continue // far too late: skip
+            if (at < now) at = now
+            if (now - (c.spokenAt + c.spokenDur) > 13000) continue
             synchronized(this) {
-                if (at < lastCueAt + 350) at = lastCueAt + 350 // keep order, never flicker
+                val minGap = 900L
+                if (at < lastCueAt + minGap) at = lastCueAt + minGap
                 lastCueAt = at
             }
-            val nextAt = cues.getOrNull(idx + 1)?.let { it.spokenAt + shift }
-            val minRead = 900L + c.text.length * 38L       // time needed to read the line
-            var dur = max(c.spokenDur + 450, minRead)
-            if (nextAt != null) dur = min(dur, max(nextAt - at - 60, 700L))
+            val nextAt = merged.getOrNull(idx + 1)?.let { max(it.spokenAt + shift, at + 900L) }
+            val minRead = 1100L + c.text.length * 36L
+            var dur = max(c.spokenDur + 550, minRead)
+            if (nextAt != null) dur = min(dur, max(nextAt - at - 40, 850L))
             dur = min(dur, 7000L)
             val lateBy = at - c.spokenAt
-            ui.postDelayed({ if (!closed && !sync.showing && !sync.inBreak) { Log.i("TJSYNC", "live late=$lateBy dur=$dur ${c.text.take(40)}"); overlay?.show(c.text, dur) } }, max(0L, at - now))
+            ui.postDelayed({
+                if (!closed && !sync.showing) {
+                    Log.i("TJSYNC", "live late=$lateBy dur=$dur ${c.text.replace('\n', ' ').take(48)}")
+                    overlay?.show(c.text, dur)
+                }
+            }, max(0L, at - now))
         }
     }
 
@@ -405,9 +438,9 @@ class Pipeline(
     private fun onError(e: Exception) {
         Log.w("Tarjuman", "request failed", e)
         val now = SystemClock.elapsedRealtime()
-        // busy / limit: slow down silently, never bother the viewer with it
+        // busy / limit: brief cooldown only (AiClient already rotates keys & models)
         if (e is HttpError && (e.code == 429 || e.code >= 500)) {
-            pausedUntil = now + e.retryAfterSec * 1000L
+            pausedUntil = now + e.retryAfterSec.coerceIn(1, 3) * 1000L
             return
         }
         val msg = when {

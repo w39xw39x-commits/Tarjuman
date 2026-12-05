@@ -154,32 +154,33 @@ class SubtitleOverlay(private val ctx: Context, private val type: Int) : SubSink
         try {
             cardView?.let { try { wm.removeView(it) } catch (_: Exception) { } }
             val m = ctx.resources.displayMetrics
+            val th = UiThemes.current(ctx)
             val box = LinearLayout(ctx).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                layoutDirection = View.LAYOUT_DIRECTION_RTL
+                layoutDirection = if (Prefs.isRtl(ctx)) View.LAYOUT_DIRECTION_RTL else View.LAYOUT_DIRECTION_LTR
                 val p = dp(12f).toInt(); setPadding(p, p, p, p)
                 background = GradientDrawable().apply {
-                    cornerRadius = dp(20f); setColor(0xB80B0E1A.toInt()); setStroke(dp(1f).toInt(), 0x33FFFFFF)
+                    cornerRadius = dp(th.cardRadius); setColor(0xE00C0E16.toInt()); setStroke(dp(1.5f).toInt(), th.primary)
                 }
             }
             if (poster != null) box.addView(ImageView(ctx).apply {
                 setImageBitmap(poster); scaleType = ImageView.ScaleType.CENTER_CROP
                 clipToOutline = true
                 outlineProvider = object : ViewOutlineProvider() {
-                    override fun getOutline(v: View, o: Outline) { o.setRoundRect(0, 0, v.width, v.height, dp(12f)) }
+                    override fun getOutline(v: View, o: Outline) { o.setRoundRect(0, 0, v.width, v.height, dp(10f)) }
                 }
-            }, LinearLayout.LayoutParams(dp(96f).toInt(), dp(144f).toInt()))
+            }, LinearLayout.LayoutParams(dp(92f).toInt(), dp(136f).toInt()))
             val col = LinearLayout(ctx).apply {
                 orientation = LinearLayout.VERTICAL
                 setPadding(dp(16f).toInt(), 0, dp(8f).toInt(), 0)
             }
             col.addView(TextView(ctx).apply {
-                text = title; setTextColor(Color.WHITE); textSize = 21f; typeface = Typeface.DEFAULT_BOLD
+                text = title; setTextColor(Color.WHITE); textSize = 20f; typeface = Typeface.DEFAULT_BOLD
                 maxWidth = dp(320f).toInt(); maxLines = 2
             })
             if (info.isNotBlank()) col.addView(TextView(ctx).apply {
-                text = info; setTextColor(0xFFF5C451.toInt()); textSize = 15f
+                text = info; setTextColor(th.primary); textSize = 15f
                 setPadding(0, dp(8f).toInt(), 0, 0); maxWidth = dp(320f).toInt()
             })
             box.addView(col)

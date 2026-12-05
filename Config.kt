@@ -33,24 +33,25 @@ object Config {
         Lang("auto", "تلقائي (أي لغة)", "auto"),
         Lang("en", "إنجليزي", "English"),
         Lang("tr", "تركي", "Turkish"),
-        Lang("hi", "هندي", "Hindi"),
-        Lang("ko", "كوري", "Korean"),
+        Lang("sv", "سويدي", "Swedish"),
+        Lang("it", "إيطالي", "Italian"),
         Lang("es", "إسباني", "Spanish"),
         Lang("fr", "فرنسي", "French"),
+        Lang("de", "ألماني", "German"),
+        Lang("hi", "هندي", "Hindi"),
+        Lang("ko", "كوري", "Korean"),
         Lang("ja", "ياباني", "Japanese"),
         Lang("zh", "صيني", "Chinese"),
         Lang("ru", "روسي", "Russian"),
-        Lang("de", "ألماني", "German"),
-        Lang("it", "إيطالي", "Italian"),
         Lang("pt", "برتغالي", "Portuguese"),
         Lang("fa", "فارسي", "Persian"),
         Lang("ur", "أوردو", "Urdu"),
     )
 
     val MODES = listOf(
-        Mode("سريع (تأخير أقل)", 800, 3000, 280, "gemini-flash-lite-latest"),
-        Mode("متوازن (موصى به)", 1000, 3500, 300, "gemini-flash-lite-latest"),
-        Mode("دقيق جداً", 1400, 6500, 420, "gemini-flash-latest"),
+        Mode("سريع (تأخير أقل)", 700, 2600, 220, "gemini-flash-lite-latest"),
+        Mode("متوازن (موصى به)", 900, 3200, 260, "gemini-flash-lite-latest"),
+        Mode("دقيق جداً", 1200, 4200, 340, "gemini-flash-latest"),
     )
 
     val FONT_SIZES = listOf(20, 24, 28, 32, 36, 42, 48)
@@ -120,6 +121,24 @@ object Prefs {
 
     fun toggleKey(c: Context) = sp(c).getInt("tkey", KeyEvent.KEYCODE_PROG_RED)
     fun setToggleKey(c: Context, v: Int) = sp(c).edit().putInt("tkey", v).apply()
+
+    /** Active UI theme: 0 = Cinematic, 1 = Aurora Glass, 2 = Control Room. */
+    fun themeIdx(c: Context) = sp(c).getInt("ui_theme", 0).coerceIn(0, 2)
+    fun setThemeIdx(c: Context, v: Int) = sp(c).edit().putInt("ui_theme", v.coerceIn(0, 2)).apply()
+
+    /** Interface language: "ar" (RTL) or "en" (LTR). */
+    fun uiLang(c: Context) = sp(c).getString("ui_lang", "ar") ?: "ar"
+    fun setUiLang(c: Context, v: String) = sp(c).edit().putString("ui_lang", v).apply()
+    fun isRtl(c: Context) = uiLang(c) != "en"
+
+    /** Favorite channel names (user-starred in the channel browser). */
+    fun favorites(c: Context): Set<String> = sp(c).getStringSet("fav_channels", emptySet()) ?: emptySet()
+    fun toggleFavorite(c: Context, name: String): Boolean {
+        val next = LinkedHashSet(favorites(c))
+        val added = if (next.contains(name)) { next.remove(name); false } else { next.add(name); true }
+        sp(c).edit().putStringSet("fav_channels", next).apply()
+        return added
+    }
 
     fun keyName(code: Int): String = Keys.NAMES[code] ?: KeyEvent.keyCodeToString(code).removePrefix("KEYCODE_")
 }

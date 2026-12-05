@@ -14,7 +14,7 @@ val buildNumber: Int = ((project.findProperty("BUILD_NUMBER") as String?) ?: "1"
 
 android {
     namespace = "com.tarjuman.tv"
-    compileSdk = 34
+    compileSdk = 35
 
     defaultConfig {
         applicationId = "com.tarjuman.tv"

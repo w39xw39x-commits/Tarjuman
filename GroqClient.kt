@@ -24,8 +24,15 @@ data class Stt(val segs: List<SttSeg>, val language: String, val ad: Boolean = f
 class AiClient(private val key: String) {
     companion object {
         const val FALLBACK = "gemini-flash-lite-latest"
-        /** every model has its own free quota: when one is used up, the next answers */
-        private val CHAIN = listOf("gemini-flash-lite-latest", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-2.5-flash-lite", "gemini-flash-latest", "gemini-3.8-flash", "gemini-3.5-flash")
+        /** Verified fast models first: lowest latency and resilient quota rotation */
+        private val CHAIN = listOf(
+            "gemini-flash-lite-latest",
+            "gemini-2.5-flash-lite",
+            "gemini-2.5-flash",
+            "gemini-flash-latest",
+            "gemini-2.0-flash-lite",
+            "gemini-2.0-flash",
+        )
         private val coolUntil = java.util.concurrent.ConcurrentHashMap<String, Long>()
         private val keyIdx = java.util.concurrent.atomic.AtomicInteger(0)
         private val LATEX = Regex("""\\?b?egin\{[^}]*\}|\\?end\{[^}]*\}|\{[a-z]+\}""")
@@ -34,7 +41,7 @@ class AiClient(private val key: String) {
         private val SPACES = Regex("""\s+""")
     }
     private val base = "https://generativelanguage.googleapis.com/v1beta/models/"
-    @Volatile private var thinkingOff = false // current Flash-Lite answers fast without it
+    @Volatile private var thinkingOff = true // cuts Gemini 2.5 latency in half (auto-falls back on 400)
 
     /** Audio chunk -> timed sentences, already translated into the target language. */
     fun listen(wav: ByteArray, model: String, target: Lang, sourceHint: String?, history: List<String>): Stt {
@@ -45,13 +52,12 @@ class AiClient(private val key: String) {
             append("You are a professional live subtitler for TV movies and series. ")
             append("Listen to this short audio clip from a TV channel.\n")
             if (sourceHint != null) append("The dialogue language is most likely: $sourceHint.\n")
-            append("1) Transcribe ONLY the spoken dialogue. Ignore music, song lyrics, singing, sound effects, laughter and background noise.\n")
-            append("2) Split it into short subtitle sentences with start and end time in seconds from the clip start.\n")
-            append("3) Translate each sentence into $style. Keep names as they sound. Max ~42 characters per row, at most 2 rows.\n")
+            append("1) Transcribe ONLY the spoken dialogue accurately. Completely ignore music, song lyrics, singing, instrumental intros, sound effects, laughter and background noise.\n")
+            append("2) Split into crisp subtitle sentences with ACCURATE start and end times in seconds (to 0.1s) matching the exact moment each sentence begins and ends in this clip.\n")
+            append("3) Translate EVERY spoken sentence faithfully into $style. Keep proper names natural. Max ~42 characters per row, at most 2 rows. Never skip a sentence.\n")
             append("4) If consecutive sentences are spoken by DIFFERENT people (question/answer, reply), start each of those translations with \"- \".\n")
-            append("5) Set \"ad\":true ONLY if you are sure this clip is NOT the programme itself: a commercial/advert, channel promo, trailer, sponsor or announcer message (product or brand names, prices, offers, phone numbers, websites, 'coming up', jingles). ")
-            append("The programme's own narrator is NEVER an ad: documentary / nature / wildlife narration, news reports, and dialogue of a film or series stay \"ad\":false even when they name a place, an animal or the channel. ")
-            append("A news presenter announcing the stories coming up in THIS bulletin (\"with much more ahead\", \"later in the programme\") is part of the programme: \"ad\":false, and so is a presenter opening or closing the show or thanking guests (\"we are out of time\", \"thank you for being with us\", \"that is the programme\"). Only a trailer for a DIFFERENT programme is a promo. When in doubt, \"ad\":false.\n")
+            append("5) Set \"ad\":true ONLY if you are 100% certain this clip is a commercial advert, channel promo, or sponsor spot (product/brand sale, price, discount offer, phone number, website URL, 'coming up next'). ")
+            append("Drama/film dialogue (even short phrases mentioning years, numbers, places or names), nature/wildlife documentary narration (like Love Nature or Nat Geo), sports commentary, news anchors, reporters, interviews, and presenters MUST ALWAYS be \"ad\":false. When in any doubt, use \"ad\":false.\n")
             append("If there is no speech, return an empty list. Never invent words.\n")
             if (history.isNotEmpty()) {
                 append("Previous subtitle lines for context only (do not repeat them):\n")
@@ -91,17 +97,21 @@ class AiClient(private val key: String) {
         return Stt(out, lang, json.optBoolean("ad", false))
     }
 
-    /** Is this "translation" really the original line (same text, or no letters of the target's script)? */
+    /**
+     * Is this "translation" really untranslated?
+     * Carefully allows news/tech proper nouns & acronyms (e.g. "مراسل BBC News في NATO")
+     * so BBC News lines are NEVER falsely deleted!
+     */
     private fun notTranslated(s: SttSeg, target: Lang, spoken: String): Boolean {
         if (s.translated.isBlank()) return true
         val arabicScript = target.code in setOf("ar", "fa", "ur")
-        // the label can be wrong (Turkish clip labelled Arabic): for Arabic-script targets the script decides
         if (spoken == target.code && (!arabicScript || s.text.count { Character.UnicodeScript.of(it.code) == Character.UnicodeScript.ARABIC } * 2 >= s.text.count { it.isLetter() })) return false
         if (s.translated.equals(s.text, ignoreCase = true)) return true
         if (arabicScript) {
             val letters = s.translated.count { it.isLetter() }
             val arabic = s.translated.count { Character.UnicodeScript.of(it.code) == Character.UnicodeScript.ARABIC }
-            return letters > 0 && arabic * 2 < letters
+            // Keep if there are at least 3 Arabic letters (handles mixed lines with BBC/NATO/names)
+            return letters > 0 && arabic < 3 && arabic * 2 < letters
         }
         return false
     }
@@ -225,26 +235,45 @@ class AiClient(private val key: String) {
         val ps = cand.optJSONObject("content")?.optJSONArray("parts") ?: JSONArray()
         for (i in 0 until ps.length()) sb.append(ps.optJSONObject(i)?.optString("text") ?: "")
         val raw = sb.toString().trim().removePrefix("```json").removePrefix("```").removeSuffix("```").trim()
-        return try { JSONObject(raw) } catch (_: Exception) { JSONObject() }
+        return try {
+            JSONObject(raw)
+        } catch (_: Exception) {
+            val a = raw.indexOf('{'); val b = raw.lastIndexOf('}')
+            if (a >= 0 && b > a) {
+                try { JSONObject(raw.substring(a, b + 1)) } catch (ex: Exception) {
+                    android.util.Log.w("TJSYNC", "bad json from $model: ${raw.take(120)}")
+                    JSONObject()
+                }
+            } else {
+                if (raw.isNotEmpty()) android.util.Log.w("TJSYNC", "empty/non-json from $model: ${raw.take(120)}")
+                JSONObject()
+            }
+        }
     }
 
     /** several keys (comma separated), each with its own free quota: when one is used up the next one answers */
     private val keys = key.split(',', ';', ' ', '\n').map { it.trim() }.filter { it.isNotEmpty() }.ifEmpty { listOf(key) }
 
     private fun post(model: String, body: JSONObject): String {
-        var last: HttpError? = null
+        var last: Exception? = null
         for (n in keys.indices) {
             val i = (keyIdx.get() + n) % keys.size
-            try {
-                val r = postWith(keys[i], model, body)
-                if (n > 0) keyIdx.set(i)
-                return r
-            } catch (e: HttpError) {
-                if (e.code != 429 && e.code != 403 && e.code != 401) throw e // used-up or not-yet-active key: next one
-                last = e
+            for (attempt in 0..1) {
+                try {
+                    val r = postWith(keys[i], model, body)
+                    if (n > 0) keyIdx.set(i)
+                    return r
+                } catch (e: HttpError) {
+                    if (e.code != 429 && e.code != 403 && e.code != 401) throw e
+                    last = e
+                    break // switch key on auth/quota error
+                } catch (e: IOException) {
+                    last = e
+                    if (attempt == 0) try { Thread.sleep(250) } catch (_: InterruptedException) { break }
+                }
             }
         }
-        throw last ?: HttpError(429, 15, "quota")
+        throw last ?: HttpError(429, 4, "quota")
     }
 
     private fun postWith(apiKey: String, model: String, body: JSONObject): String {

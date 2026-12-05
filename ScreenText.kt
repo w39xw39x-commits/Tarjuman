@@ -137,10 +137,10 @@ class ScreenTextWatcher(
     }
 
     private companion object {
-        /** smallest line height translated, as a share of the screen height (big captions only) */
-        const val MIN_LINE_HEIGHT = 0.04f
-        /** average OCR confidence of the lines (0..1): blurry or half-read text is skipped */
-        const val MIN_CONFIDENCE = 0.80
+        /** smallest line height translated, as a share of the screen height (prominent place/landmark captions) */
+        const val MIN_LINE_HEIGHT = 0.032f
+        /** average OCR confidence of the lines (0..1): captures stylized documentary/film title cards reliably */
+        const val MIN_CONFIDENCE = 0.68
     }
 
     /** text -> (center x, center y, consecutive steady looks) */

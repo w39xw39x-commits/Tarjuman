@@ -196,16 +196,20 @@ class LinkServer(private val ctx: Context, private val onSaved: (Int) -> Unit) {
     }
 
     private fun page(msg: String) = """<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1"><title>ترجمان — إضافة القنوات</title>
-<style>body{margin:0;font-family:system-ui,Tahoma,sans-serif;background:#0B1022;color:#fff;display:flex;justify-content:center}
-main{max-width:460px;width:100%;padding:28px}h1{margin:0 0 6px;font-size:26px}p{color:#C3C9E6;line-height:1.7}
-label{display:block;margin:18px 0 8px;font-weight:700}input[type=url],input[type=file]{width:100%;box-sizing:border-box;padding:14px;border-radius:12px;border:1px solid #39407a;background:#151C3C;color:#fff;font-size:16px}
-button{margin-top:16px;width:100%;padding:15px;border:0;border-radius:14px;background:#FFC94A;color:#10142E;font-weight:800;font-size:18px}
-.msg{margin-top:18px;padding:14px;border-radius:12px;background:#117A4A}.or{text-align:center;color:#A9B1D6;margin:20px 0 0}</style></head>
-<body><main><h1>ترجمان</h1><p>أضف قائمة قنوات IPTV إلى الرسيفر.</p>
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>ترجمان — إرسال القنوات</title>
+<style>body{margin:0;min-height:100vh;font-family:system-ui,-apple-system,Tahoma,sans-serif;background:radial-gradient(circle at top,#181426,#0A0A0C 70%);color:#F5F5F7;display:flex;align-items:center;justify-content:center;padding:20px;box-sizing:border-box}
+main{max-width:440px;width:100%;padding:28px;border-radius:24px;background:#16161A;border:1px solid #2A2A31;box-shadow:0 20px 50px rgba(0,0,0,.5)}
+h1{margin:0 0 6px;font-size:26px;background:linear-gradient(135deg,#FFB020,#E5322D);-webkit-background-clip:text;-webkit-text-fill-color:transparent}
+p{color:#A1A1AA;line-height:1.6;margin:0 0 18px}
+label{display:block;margin:16px 0 8px;font-weight:700;font-size:14px;color:#E4E4EA}
+input[type=url],input[type=file]{width:100%;box-sizing:border-box;padding:14px;border-radius:12px;border:1px solid #2A2A31;background:#202026;color:#F5F5F7;font-size:15px}
+button{margin-top:20px;width:100%;padding:15px;border:0;border-radius:12px;background:linear-gradient(135deg,#FFB020,#E5322D);color:#111114;font-weight:800;font-size:17px;cursor:pointer}
+.msg{margin-bottom:16px;padding:14px;border-radius:12px;background:rgba(61,220,132,.16);border:1px solid #3DDC84;color:#3DDC84;font-weight:700}
+.or{text-align:center;color:#71717A;margin:16px 0 4px;font-size:13px}</style></head>
+<body><main><h1>ترجمان</h1><p>أرسل قائمة قنوات IPTV مباشرة إلى الرسيفر عبر Wi-Fi.</p>
 ${if (msg.isNotEmpty()) "<div class=msg>$msg</div>" else ""}
-<form method="post" enctype="multipart/form-data"><label>رابط القائمة (M3U)</label>
+<form method="post" enctype="multipart/form-data"><label>رابط القائمة (M3U / M3U8)</label>
 <input type="url" name="url" placeholder="http://...">
-<p class="or">أو</p><label>ملف القائمة</label><input type="file" name="file" accept=".m3u,.m3u8,audio/x-mpegurl,*/*">
-<button type="submit">حفظ في الرسيفر</button></form></main></body></html>"""
+<p class="or">— أو اختر ملفاً من جهازك —</p><label>ملف القائمة</label><input type="file" name="file" accept=".m3u,.m3u8,audio/x-mpegurl,*/*">
+<button type="submit">إرسال وحفظ في الرسيفر</button></form></main></body></html>"""
 }

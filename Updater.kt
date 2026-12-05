@@ -95,7 +95,9 @@ class UpdateActivity : Activity() {
         super.onCreate(savedInstanceState)
         showing = true
         if (CaptureService.running) CaptureService.stop(this)
-        window.decorView.layoutDirection = View.LAYOUT_DIRECTION_RTL
+        val kit = UiKit(this, UiThemes.current(this))
+        val th = kit.t
+        window.decorView.layoutDirection = if (kit.isArabic) View.LAYOUT_DIRECTION_RTL else View.LAYOUT_DIRECTION_LTR
 
         val name = intent.getStringExtra("name") ?: ""
         val notes = intent.getStringArrayExtra("notes") ?: emptyArray()
@@ -103,9 +105,8 @@ class UpdateActivity : Activity() {
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(32f), dp(28f), dp(32f), dp(24f))
-            background = GradientDrawable().apply {
-                cornerRadius = dp(24f).toFloat(); setColor(0xFF151C3C.toInt()); setStroke(dp(2f), 0x99FFC94A.toInt())
-            }
+            background = kit.shape(th.surfaceElevated, th.modalRadius, th.primary, 2f)
+            elevation = kit.dp(18f)
         }
         val head = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
         head.addView(ImageView(this).apply { setImageResource(R.drawable.logo); adjustViewBounds = true },
@@ -113,33 +114,33 @@ class UpdateActivity : Activity() {
         head.addView(LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(12f), 0, dp(12f), 0)
-            addView(tv("تحديث جديد متوفر", 24f, Color.WHITE, true))
-            addView(tv("الإصدار $name · مطلوب للمتابعة", 15f, 0xFFFFC94A.toInt(), true))
+            addView(tv("تحديث جديد متوفر", 24f, th.text, true))
+            addView(tv("الإصدار $name · مطلوب للمتابعة", 15f, th.primary, true))
         })
         card.addView(head)
         val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(0, dp(14f), 0, dp(10f)) }
-        notes.forEach { list.addView(tv("• $it", 17f, 0xFFE4E8FA.toInt(), false).apply { setLineSpacing(0f, 1.25f) }) }
+        notes.forEach { list.addView(tv("• $it", 17f, th.text, false).apply { setLineSpacing(0f, 1.3f) }) }
         card.addView(list)
         bar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 100; progress = 0; visibility = View.INVISIBLE
-            progressTintList = android.content.res.ColorStateList.valueOf(0xFFFFC94A.toInt())
+            progressTintList = android.content.res.ColorStateList.valueOf(th.primary)
         }
         card.addView(bar, LinearLayout.LayoutParams(MATCH_PARENT, dp(12f)))
-        status = tv("", 14f, 0xFFA9B1D6.toInt(), false)
+        status = tv("", 14f, th.textSecondary, false)
         card.addView(status)
-        btn = tv("تحديث الآن", 20f, 0xFF10142E.toInt(), true).apply {
+        btn = tv("تحديث الآن", 20f, th.onPrimary, true).apply {
             gravity = Gravity.CENTER
             setPadding(0, dp(14f), 0, dp(14f))
-            isFocusable = true; isClickable = true
-            background = GradientDrawable().apply { cornerRadius = dp(16f).toFloat(); setColor(0xFFFFC94A.toInt()); setStroke(dp(3f), Color.WHITE) }
+            background = kit.primaryButtonBg()
+            kit.makeFocusable(this, 1.04f)
             setOnClickListener { start() }
         }
-        card.addView(btn, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(12f) })
-        card.addView(tv("بعد التثبيت يُغلق التطبيق ويعود للعمل تلقائياً خلال ثانيتين", 13f, 0xFFA9B1D6.toInt(), false).apply {
+        card.addView(btn, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(14f) })
+        card.addView(tv("بعد التثبيت يُغلق التطبيق ويعود للعمل تلقائياً خلال ثانيتين", 13.5f, th.textSecondary, false).apply {
             gravity = Gravity.CENTER; setPadding(0, dp(10f), 0, 0)
         })
 
-        val root = FrameLayout(this).apply { setBackgroundColor(0xF2060914.toInt()) }
+        val root = FrameLayout(this).apply { background = kit.rootBg() }
         val w = minOf(dp(600f), (resources.displayMetrics.widthPixels * 0.9).toInt())
         root.addView(card, FrameLayout.LayoutParams(w, WRAP_CONTENT, Gravity.CENTER))
         setContentView(root)

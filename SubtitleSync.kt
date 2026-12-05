@@ -99,9 +99,8 @@ class SubtitleSync(
     @Volatile var expectedTitle = ""
     val showing: Boolean get() = state == State.LOCKED && cues.isNotEmpty()
 
-    /** An ad break (or pause) inside a recognised film: show nothing at all, wait for the film. */
-    val inBreak: Boolean get() = state == State.LOST && cues.isNotEmpty() &&
-        SystemClock.elapsedRealtime() - lostAt < 4 * 60000
+    /** Live translation bridges seamlessly whenever file lock is lost (no 4-minute blackouts). */
+    val inBreak: Boolean get() = false
 
     init { current = this }
 

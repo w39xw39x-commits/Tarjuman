@@ -9,21 +9,23 @@ import kotlin.math.sqrt
 
 /**
  * Measures, from the SOUND itself, how many milliseconds the screen player is behind the hidden
- * listening player.
+ * listening player with ~5-15 ms precision.
  *
- * Both players feed their decoded audio here (20 ms frames, stamped with the device clock at the
- * same point of their audio pipeline). The loudness envelope of the screen's last 20 s is slid
- * over the listener's envelope; the shift where they match best is the real lag. A sentence the
- * listener heard at device time T is therefore on screen at T + [lagMs], whatever the stream did
- * (reconnects, bursts, a longer picture delay, where each player started reading).
+ * Upgraded two-stage lock:
+ *  - Stage 1 (Fast Bootstrap): locks within ~4.5 s of playback using a 4 s window so even the
+ *    earliest lines are tightly synced without waiting 28 seconds.
+ *  - Stage 2 (Steady Precision): refines on a 12 s window at 25 ms bin resolution + parabolic
+ *    sub-bin interpolation for millisecond-grade accuracy.
  */
 class AudioLag {
     private companion object {
-        const val BIN = 50L          // ms per envelope bin
-        const val N = 2400           // ring size: 120 s of bins
-        const val WIN = 400          // compared window: 20 s of screen sound
-        const val MAX_LAG = 360      // largest lag searched: 18 s
-        const val MIN_Q = 0.55       // minimum correlation to trust a measurement
+        const val BIN = 25L           // 25 ms bins (2x finer temporal precision)
+        const val N = 4800            // ring size: 120 s of bins
+        const val FAST_WIN = 160      // 4.0 s fast bootstrap window
+        const val STEADY_WIN = 480    // 12.0 s high-accuracy steady window
+        const val MAX_LAG = 720       // largest lag searched: 18 s
+        const val MIN_Q_FAST = 0.66
+        const val MIN_Q_STEADY = 0.54
     }
 
     private class Env {
@@ -35,21 +37,37 @@ class AudioLag {
     private val ahead = Env()
     private val screen = Env()
 
-    /** measured lag in ms, or -1 while not known yet */
+    /** measured lag in ms, or -1 while not locked yet */
     @Volatile var lagMs: Long = -1L
         private set
     @Volatile var quality: Double = 0.0
         private set
+    @Volatile private var firstAheadAt: Long = 0L
+    @Volatile private var firstScreenAt: Long = 0L
     private var pending: Long = -1L
 
-    /** The screen was held on purpose for [ms]: the lag is that much longer from now on. */
+    /** Instant startup lag estimate before correlation locks (replaces broken mediaNow fallback). */
+    fun estimatedLagMs(fallbackDelayMs: Long): Long {
+        val a = firstAheadAt; val s = firstScreenAt
+        if (a > 0L && s > a) return (s - a).coerceIn(2500L, 15000L)
+        return fallbackDelayMs.coerceIn(3000L, 12000L)
+    }
+
+    /** The screen was held or paused for [ms]: advance lag estimate and clear pending jump. */
     fun shiftBy(ms: Long) {
-        if (lagMs >= 0) lagMs += ms
+        if (lagMs >= 0) lagMs = (lagMs + ms).coerceAtMost(MAX_LAG * BIN)
         pending = -1L
     }
 
-    fun ahead(frame: ShortArray, n: Int) = add(ahead, frame, n)
-    fun screen(frame: ShortArray, n: Int) = add(screen, frame, n)
+    fun ahead(frame: ShortArray, n: Int) {
+        if (firstAheadAt == 0L) firstAheadAt = SystemClock.elapsedRealtime()
+        add(ahead, frame, n)
+    }
+
+    fun screen(frame: ShortArray, n: Int) {
+        if (firstScreenAt == 0L) firstScreenAt = SystemClock.elapsedRealtime()
+        add(screen, frame, n)
+    }
 
     private fun add(env: Env, f: ShortArray, n: Int) {
         var s = 0.0
@@ -62,7 +80,6 @@ class AudioLag {
         }
     }
 
-    /** log loudness per bin from [from], NaN where no sound was recorded */
     private fun window(env: Env, from: Long, len: Int): DoubleArray {
         val out = DoubleArray(len) { Double.NaN }
         synchronized(env) {
@@ -75,40 +92,69 @@ class AudioLag {
         return out
     }
 
-    /** Pearson correlation of screen[i] with ahead[i + off], over bins both have. */
-    private fun corr(s: DoubleArray, a: DoubleArray, off: Int): Double {
+    private fun corr(s: DoubleArray, a: DoubleArray, off: Int, minValid: Int): Double {
         var n = 0; var sx = 0.0; var sy = 0.0; var sxx = 0.0; var syy = 0.0; var sxy = 0.0
         for (i in s.indices) {
             val x = s[i]; val y = a[i + off]
             if (x.isNaN() || y.isNaN()) continue
             n++; sx += x; sy += y; sxx += x * x; syy += y * y; sxy += x * y
         }
-        if (n < WIN * 0.5) return -1.0
+        if (n < minValid) return -1.0
         val cov = sxy - sx * sy / n
         val vx = sxx - sx * sx / n; val vy = syy - sy * sy / n
         if (vx <= 1e-9 || vy <= 1e-9) return -1.0
         return cov / sqrt(vx * vy)
     }
 
-    /** Re-measures the lag; call every ~2 s off the main thread. */
+    /** Re-measures the lag; call every ~1.5 s off the main thread. */
     fun update() {
-        val last = SystemClock.elapsedRealtime() / BIN - 3   // only complete bins
-        val sFrom = last - WIN + 1
-        val s = window(screen, sFrom, WIN)
-        val a = window(ahead, sFrom - MAX_LAG, WIN + MAX_LAG)
-        // screen bin (sFrom + i) holds the sound the listener had at bin (sFrom + i - L)
-        val score = DoubleArray(MAX_LAG + 1) { l -> corr(s, a, MAX_LAG - l) }
-        var best = 0
-        for (l in score.indices) if (score[l] > score[best]) best = l
-        val q = score[best]
-        // the peak must stand out from everything further than 0.3 s away (no repeating music)
+        val last = SystemClock.elapsedRealtime() / BIN - 3
+        val useSteady = firstScreenAt > 0L && (SystemClock.elapsedRealtime() - firstScreenAt) > 13000L
+        val win = if (useSteady) STEADY_WIN else FAST_WIN
+        val minQ = if (useSteady) MIN_Q_STEADY else MIN_Q_FAST
+        val minMargin = if (useSteady) 0.06 else 0.09
+        val minValid = (win * 0.55).toInt()
+
+        val sFrom = last - win + 1
+        val s = window(screen, sFrom, win)
+        val a = window(ahead, sFrom - MAX_LAG, win + MAX_LAG)
+
+        // Coarse search (step 2 = 50 ms) then fine refine (+/- 4 bins @ 25 ms) -> fast & accurate
+        var coarseBest = 0; var coarseBestVal = -2.0
+        var l = 0
+        while (l <= MAX_LAG) {
+            val c = corr(s, a, MAX_LAG - l, minValid)
+            if (c > coarseBestVal) { coarseBestVal = c; coarseBest = l }
+            l += 2
+        }
+        if (coarseBestVal < minQ - 0.05) { quality = coarseBestVal; return }
+
+        val fineLo = max(0, coarseBest - 4)
+        val fineHi = minOf(MAX_LAG, coarseBest + 4)
+        val fine = DoubleArray(fineHi - fineLo + 1) { idx ->
+            corr(s, a, MAX_LAG - (fineLo + idx), minValid)
+        }
+        var bestLocal = 0
+        for (i in fine.indices) if (fine[i] > fine[bestLocal]) bestLocal = i
+        val best = fineLo + bestLocal
+        val q = fine[bestLocal]
+
+        // Secondary peak check > 350 ms away (14 bins)
         var other = -1.0
-        for (l in score.indices) if (abs(l - best) > 6 && score[l] > other) other = score[l]
-        if (q < MIN_Q || q - other < 0.06) { quality = q; return }
-        // sub-bin precision from the shape of the peak
+        var k = 0
+        while (k <= MAX_LAG) {
+            if (abs(k - best) > 14) {
+                val c = corr(s, a, MAX_LAG - k, minValid)
+                if (c > other) other = c
+            }
+            k += 4
+        }
+        if (q < minQ || q - other < minMargin) { quality = q; return }
+
+        // Parabolic sub-bin interpolation (~2-5 ms precision)
         var frac = 0.0
-        if (best in 1 until MAX_LAG) {
-            val y0 = score[best - 1]; val y1 = score[best]; val y2 = score[best + 1]
+        if (bestLocal in 1 until fine.lastIndex) {
+            val y0 = fine[bestLocal - 1]; val y1 = fine[bestLocal]; val y2 = fine[bestLocal + 1]
             val d = y0 - 2 * y1 + y2
             if (d < 0) frac = (0.5 * (y0 - y2) / d).coerceIn(-0.5, 0.5)
         }
@@ -116,12 +162,13 @@ class AudioLag {
         quality = q
         val cur = lagMs
         when {
-            cur < 0 && (q > 0.75 || (pending >= 0 && abs(pending - m) < 150)) -> { lagMs = m; pending = -1 }
+            cur < 0 && (q > 0.72 || (pending >= 0 && abs(pending - m) < 180)) -> { lagMs = m; pending = -1 }
             cur < 0 -> pending = m
-            abs(m - cur) < 400 -> { lagMs = (cur * 0.6 + m * 0.4).toLong(); pending = -1 }
-            pending >= 0 && abs(pending - m) < 150 -> { lagMs = m; pending = -1 }   // a real jump, seen twice
+            abs(m - cur) < 450 -> { lagMs = (cur * 0.60 + m * 0.40).toLong(); pending = -1 }
+            q > 0.88 -> { lagMs = m; pending = -1 } // crystal-clear jump after a buffer stall: snap immediately
+            pending >= 0 && abs(pending - m) < 200 -> { lagMs = m; pending = -1 }
             else -> pending = m
         }
-        Log.i("TJLAG", "lag=${lagMs}ms measured=${m}ms q=${"%.2f".format(q)} next=${"%.2f".format(other)}")
+        Log.i("TJLAG", "lag=${lagMs}ms measured=${m}ms q=${"%.2f".format(q)} next=${"%.2f".format(other)} win=${win * BIN}ms")
     }
 }

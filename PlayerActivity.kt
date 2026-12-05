@@ -4,28 +4,37 @@ import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.graphics.Color
+import android.graphics.Outline
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
+import android.view.ViewGroup
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+import android.view.ViewOutlineProvider
 import android.view.WindowManager
+import android.view.animation.DecelerateInterpolator
 import android.widget.FrameLayout
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.ProgressBar
+import android.widget.ScrollView
 import android.widget.TextView
 import androidx.annotation.OptIn
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
-import androidx.media3.common.Timeline
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.audio.AudioSink
@@ -33,8 +42,6 @@ import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.audio.TeeAudioProcessor
 import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
-import androidx.media3.ui.AspectRatioFrameLayout
-import androidx.media3.ui.PlayerView
 import kotlin.math.max
 import kotlin.math.min
 
@@ -48,10 +55,12 @@ class TapRenderersFactory(ctx: Context, private val tap: PcmTap) : DefaultRender
 }
 
 /**
- * IPTV player with translation in perfect sync:
- * the hidden "ahead" player listens to the live stream, the screen player shows the same stream a
- * few seconds later, and each translated line is shown exactly when the screen reaches its sentence.
- * The delay tunes itself (hidden): if a line ever arrives late, the screen waits a bit more.
+ * IPTV player with millisecond-grade dynamic subtitle synchronization:
+ * - Hidden "ahead" player decodes audio live while "screen" player displays the stream a few seconds behind.
+ * - AudioLag measures the exact acoustic lag at 25 ms bin resolution (fast 4 s bootstrap + 12 s steady lock).
+ * - Queued cues store their exact spoken timestamp and are evaluated LIVE every 20 ms against
+ *   (spokenAt + liveLag + manualSyncOffset), so every lag refinement instantly aligns all pending subtitles.
+ * - Theme-matched OSD banner, animated poster card, live ◀/▶ sync fine-tuning, and OK/Menu quick channel drawer.
  */
 @OptIn(UnstableApi::class)
 class PlayerActivity : Activity() {
@@ -61,21 +70,33 @@ class PlayerActivity : Activity() {
             private set
 
         fun open(c: Context, index: Int) {
-            c.startActivity(Intent(c, PlayerActivity::class.java).putExtra(EXTRA_INDEX, index)
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP))
+            c.startActivity(
+                Intent(c, PlayerActivity::class.java)
+                    .putExtra(EXTRA_INDEX, index)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            )
         }
 
-        /** Most accurate settings: the picture waits for the text, so there is time for quality. */
-        private val PLAYER_MODE = Mode("مشغّل", 1400, 6500, 420, AiClient.FALLBACK)
+        /** Snappy, continuous chunking so live dialogue flows uninterrupted with minimal latency. */
+        private val PLAYER_MODE = Mode("مشغّل", 900, 3600, 260, AiClient.FALLBACK)
     }
 
     private val ui = Handler(Looper.getMainLooper())
-    private lateinit var playerView: PlayerView
+    private lateinit var kit: UiKit
+    private val th get() = kit.t
+
+    private lateinit var root: FrameLayout
     private lateinit var texture: android.view.TextureView
     private var watcher: ScreenTextWatcher? = null
     private lateinit var subView: OutlineTextView
-    private lateinit var banner: TextView
-    private lateinit var status: TextView
+    private lateinit var bannerBox: LinearLayout
+    private lateinit var bannerTitle: TextView
+    private lateinit var bannerMeta: TextView
+    private lateinit var statusBox: LinearLayout
+    private lateinit var statusText: TextView
+
+    // Quick in-player channel drawer
+    private var drawer: FrameLayout? = null
 
     private var channels: List<Channel> = emptyList()
     private var index = 0
@@ -87,15 +108,14 @@ class PlayerActivity : Activity() {
     private var segmenter: Segmenter? = null
     private var hls = false
 
-    /** how far the screen is behind the listener (ms) - tuned automatically, never shown */
-    @Volatile private var delayMs = 5000L
+    /** Target buffer delay behind live listener (ms); bounded cleanly to avoid bloated startup lag. */
+    @Volatile private var delayMs = 5500L
     private var subsOn = true
 
-    /** (device time, ahead-player media time) samples to place sentences on the film timeline */
-    private val clock = ArrayDeque<Pair<Long, Long>>()
-    /** translated lines waiting for their moment, ordered by the DEVICE time they must appear */
-    private val queue = ArrayList<Pair<Long, Cue>>()
-    /** real lag of the screen behind the listener, measured from the two players' sound */
+    /** Pending translated cues ordered by spokenAt; evaluated LIVE against AudioLag on every 20 ms tick! */
+    private val queue = ArrayList<Cue>()
+
+    /** Real acoustic lag of screen behind ahead player */
     @Volatile private var lag = AudioLag()
     private var lagTimer: java.util.concurrent.ScheduledExecutorService? = null
     private var lastShownAt = 0L
@@ -105,78 +125,107 @@ class PlayerActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        if (CaptureService.running) CaptureService.stop(this) // no screen/sound capture needed here
+        if (CaptureService.running) CaptureService.stop(this)
+        kit = UiKit(this, UiThemes.current(this))
+        window.decorView.layoutDirection = if (kit.isArabic) View.LAYOUT_DIRECTION_RTL else View.LAYOUT_DIRECTION_LTR
+
         channels = Playlist.channels(this)
         index = intent.getIntExtra(EXTRA_INDEX, 0).coerceIn(0, max(0, channels.size - 1))
-        delayMs = getSharedPreferences("tarjuman", MODE_PRIVATE).getLong("player_delay", 5000L)
+        val savedDelay = getSharedPreferences("tarjuman", MODE_PRIVATE).getLong("player_delay", 5500L)
+        delayMs = savedDelay.coerceIn(5000L, 7500L)
 
-        val root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
-        playerView = PlayerView(this).apply {
-            useController = false
-            resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
-            setShutterBackgroundColor(Color.BLACK)
-        }
-        // TextureView: lets us read the shown frame for place names / captions in the scene
+        root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
         texture = android.view.TextureView(this)
         root.addView(texture, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
 
         subView = OutlineTextView(this).apply {
             gravity = Gravity.CENTER
             textDirection = View.TEXT_DIRECTION_FIRST_STRONG
-            setLineSpacing(0f, 1.1f)
+            setLineSpacing(0f, 1.12f)
             maxWidth = (resources.displayMetrics.widthPixels * 0.88).toInt()
             visibility = View.INVISIBLE
         }
         root.addView(subView, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply {
-            bottomMargin = (resources.displayMetrics.heightPixels * 0.07).toInt()
+            bottomMargin = (resources.displayMetrics.heightPixels * 0.065).toInt()
         })
 
-        banner = TextView(this).apply {
-            setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
-            typeface = Typeface.DEFAULT_BOLD
-            setPadding(dp(18f).toInt(), dp(10f).toInt(), dp(18f).toInt(), dp(10f).toInt())
-            background = GradientDrawable().apply { cornerRadius = dp(14f); setColor(0x99000000.toInt()) }
+        // Sleek Theme-Matched OSD Banner
+        bannerBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(kit.dpi(20f), kit.dpi(12f), kit.dpi(20f), kit.dpi(12f))
+            background = GradientDrawable().apply {
+                cornerRadius = kit.dp(th.cardRadius)
+                setColor(0xDE0C0E14.toInt())
+                setStroke(kit.dpi(1.5f), th.primary)
+            }
             visibility = View.INVISIBLE
         }
-        root.addView(banner, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.START).apply {
-            topMargin = dp(28f).toInt(); marginStart = dp(28f).toInt()
+        bannerTitle = kit.txt("", 20f, Color.WHITE, weight = 2)
+        bannerMeta = kit.txt("", 13.5f, 0xFFB8C0D6.toInt(), weight = 1).apply {
+            setPadding(0, kit.dpi(4f), 0, 0)
+        }
+        bannerBox.addView(bannerTitle)
+        bannerBox.addView(bannerMeta)
+        root.addView(bannerBox, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.START).apply {
+            topMargin = kit.dpi(26f); marginStart = kit.dpi(28f)
         })
 
-        status = TextView(this).apply {
-            setTextColor(0xFFFFC94A.toInt())
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
-            typeface = Typeface.DEFAULT_BOLD
-            text = "جارٍ تجهيز القناة والترجمة…"
+        // Themed Loading / Buffering Pill
+        statusBox = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(kit.dpi(22f), kit.dpi(14f), kit.dpi(22f), kit.dpi(14f))
+            background = GradientDrawable().apply {
+                cornerRadius = kit.dp(999f)
+                setColor(0xD90E1118.toInt())
+                setStroke(kit.dpi(1.5f), th.primary)
+            }
         }
-        root.addView(status, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.CENTER))
+        statusBox.addView(ProgressBar(this).apply {
+            indeterminateTintList = android.content.res.ColorStateList.valueOf(th.primary)
+        }, LinearLayout.LayoutParams(kit.dpi(24f), kit.dpi(24f)).apply { marginEnd = kit.dpi(12f) })
+        statusText = kit.txt(kit.str("جارٍ تجهيز القناة والترجمة…", "Preparing channel & live subtitles…"), 16.5f, Color.WHITE, weight = 2)
+        statusBox.addView(statusText)
+        root.addView(statusBox, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.CENTER))
+
         setContentView(root)
     }
 
     override fun onStart() {
         super.onStart()
         active = this
-        if (channels.isEmpty()) { status.text = "لا توجد قنوات — أضف قائمة القنوات من الإعدادات"; return }
-        // the old timing needed the manual +/- to compensate; the sound-measured timing does not
+        if (channels.isEmpty()) {
+            statusText.text = kit.str("لا توجد قنوات — أضف قائمة القنوات من المصادر", "No channels — add an IPTV playlist in Sources")
+            return
+        }
         val sp = getSharedPreferences("tarjuman", MODE_PRIVATE)
-        if (!sp.getBoolean("sync_v2", false)) { Prefs.setSyncAdjustMs(this, 0L); sp.edit().putBoolean("sync_v2", true).apply() }
+        if (!sp.getBoolean("sync_v2", false)) {
+            Prefs.setSyncAdjustMs(this, 0L)
+            sp.edit().putBoolean("sync_v2", true).apply()
+        }
         play(index)
         ui.post(tick)
         lagTimer = java.util.concurrent.Executors.newSingleThreadScheduledExecutor().also {
-            it.scheduleWithFixedDelay({ try { lag.update() } catch (e: Exception) { android.util.Log.w("TJLAG", "update", e) } },
-                3, 2, java.util.concurrent.TimeUnit.SECONDS)
+            it.scheduleWithFixedDelay(
+                { try { lag.update() } catch (e: Exception) { android.util.Log.w("TJLAG", "update", e) } },
+                2000, 1500, java.util.concurrent.TimeUnit.MILLISECONDS
+            )
         }
         val readText = Prefs.screenText(this)
         val checkSubs = Prefs.readySubs(this)
         if (readText || checkSubs) {
             val m = resources.displayMetrics
             watcher = try {
-                ScreenTextWatcher(null, m.widthPixels, m.heightPixels, m.densityDpi, frames = {
-                    val l = java.util.concurrent.CountDownLatch(1); var b: android.graphics.Bitmap? = null
-                    ui.post { b = try { if (texture.isAvailable) texture.getBitmap(640, 360) else null } catch (_: Exception) { null }; l.countDown() }
-                    l.await(600, java.util.concurrent.TimeUnit.MILLISECONDS); b
-                }, readText = readText,
-                    onSubsFrame = if (checkSubs) { f -> pipeline?.checkBurnedSubs(f) } else null) { t -> pipeline?.onScreenText(t) }.also { it.start() }
+                ScreenTextWatcher(
+                    null, m.widthPixels, m.heightPixels, m.densityDpi,
+                    frames = {
+                        val l = java.util.concurrent.CountDownLatch(1); var b: android.graphics.Bitmap? = null
+                        ui.post { b = try { if (texture.isAvailable) texture.getBitmap(640, 360) else null } catch (_: Exception) { null }; l.countDown() }
+                        l.await(600, java.util.concurrent.TimeUnit.MILLISECONDS); b
+                    },
+                    readText = readText,
+                    onSubsFrame = if (checkSubs) { f -> pipeline?.checkBurnedSubs(f) } else null
+                ) { t -> pipeline?.onScreenText(t) }.also { it.start() }
             } catch (_: Throwable) { null }
         }
     }
@@ -188,41 +237,60 @@ class PlayerActivity : Activity() {
         lagTimer?.shutdownNow(); lagTimer = null
         watcher?.stop(); watcher = null
         release()
-        getSharedPreferences("tarjuman", MODE_PRIVATE).edit().putLong("player_delay", delayMs).apply()
+        getSharedPreferences("tarjuman", MODE_PRIVATE).edit().putLong("player_delay", delayMs.coerceIn(5000L, 7500L)).apply()
     }
 
-    // ------------------------------------------------------------------ playback
+    // ========================================================================= Playback
+
+    private fun buildLoadControl(): DefaultLoadControl =
+        DefaultLoadControl.Builder()
+            .setBufferDurationsMs(
+                2500,  // minBufferMs
+                15000, // maxBufferMs
+                1000,  // bufferForPlaybackMs (fast start = tight lag!)
+                1500   // bufferForPlaybackAfterRebufferMs
+            )
+            .build()
 
     private fun play(i: Int) {
+        closeDrawer()
         release()
         index = (i + channels.size) % channels.size
         val ch = channels[index]
-        showBanner("${index + 1}  ${ch.name}")
-        status.visibility = View.VISIBLE
-        status.text = "جارٍ تجهيز القناة والترجمة…"
-        queue.clear(); clock.clear(); subView.visibility = View.INVISIBLE
+        delayMs = delayMs.coerceIn(5000L, 7500L)
+        showBanner("${index + 1}  ·  ${ch.name}", defaultBannerHint())
+        statusBox.visibility = View.VISIBLE
+        statusText.text = kit.str("جارٍ تجهيز القناة والترجمة…", "Preparing channel & subtitles…")
+        queue.clear(); subView.visibility = View.INVISIBLE
         hls = ch.url.contains(".m3u8", true)
 
-        // listener side: speech -> segments -> translation, placed on the film timeline
         val seg = Segmenter(PLAYER_MODE) { pipeline?.submit(it) }
         segmenter = seg
         adMarks.clear(); shownSpokenAt = -1L; frozenSince = 0L; holding = false; catchingUp = false
         lastLateAt = SystemClock.elapsedRealtime(); lastShrinkAt = lastLateAt
-        pipeline = Pipeline(this, sink, cueSink = { cue -> ui.post { place(cue) } }, modeOverride = PLAYER_MODE,
+
+        val meter = AudioLag().also { lag = it }
+        pipeline = Pipeline(
+            this, sink,
+            cueSink = { cue -> ui.post { place(cue) } },
+            modeOverride = PLAYER_MODE,
             adSink = { a, b -> ui.post { markAd(a, b) } },
-            // ready subtitle files appear with the delayed picture (measured lag, or the set delay until then)
-            displayDelayMs = { lag.lagMs.takeIf { it >= 0 } ?: delayMs })
-        val meter = AudioLag().also { lag = it }      // a new channel: measure afresh
+            displayDelayMs = { meter.lagMs.takeIf { it >= 0 } ?: meter.estimatedLagMs(delayMs) }
+        )
         val tap = PcmTap { f, n -> seg.push(f, n); meter.ahead(f, n) }
 
-        val a = ExoPlayer.Builder(this, TapRenderersFactory(this, tap)).build()
+        val a = ExoPlayer.Builder(this, TapRenderersFactory(this, tap))
+            .setLoadControl(buildLoadControl())
+            .build()
         a.trackSelectionParameters = a.trackSelectionParameters.buildUpon()
             .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, true)
             .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
             .build()
         a.volume = 0f
-        // the screen player's sound is tapped too: comparing it with the listener's gives the exact lag
-        val s = ExoPlayer.Builder(this, TapRenderersFactory(this, PcmTap { f, n -> meter.screen(f, n) })).build()
+
+        val s = ExoPlayer.Builder(this, TapRenderersFactory(this, PcmTap { f, n -> meter.screen(f, n) }))
+            .setLoadControl(buildLoadControl())
+            .build()
         s.setVideoTextureView(texture)
         ahead = a; screen = s
 
@@ -258,15 +326,42 @@ class PlayerActivity : Activity() {
 
         s.addListener(object : Player.Listener {
             override fun onPlaybackStateChanged(state: Int) {
-                if (state == Player.STATE_READY) status.visibility = View.GONE
+                if (state == Player.STATE_READY) statusBox.visibility = View.GONE
             }
             override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
                 android.util.Log.w("TJPLAY", "screen error ${error.errorCodeName}: ${error.cause}")
-                status.visibility = View.VISIBLE
-                status.text = "تعذّر تشغيل القناة — جرّب قناة أخرى"
+                statusBox.visibility = View.VISIBLE
+                statusText.text = kit.str("تعذّر تشغيل القناة — جرّب قناة أخرى (▲▼)", "Playback error — try another channel (▲▼)")
             }
         })
+
+        // Auto-identify what is airing on this IPTV channel via EpgOnline -> show Poster + hint Vosk!
+        val playGen = ++epgGen
+        val chName = ch.name
+        val curPipe = pipeline
+        Thread({
+            try {
+                val prog = EpgOnline.now(chName, "") ?: return@Thread
+                if (playGen != epgGen || prog.title.length < 2 || prog.kind !in setOf("film", "series", "kids", "any")) return@Thread
+                val (imdb, meta) = Poster.searchImdb(prog.title, prog.kind) ?: return@Thread
+                if (playGen != epgGen) return@Thread
+                val (title, year, img) = meta
+                val info = listOfNotNull(
+                    year.takeIf { it > 0 }?.toString(),
+                    if (prog.kind == "series" && (prog.season > 0 || prog.episode > 0))
+                        listOfNotNull(prog.season.takeIf { it > 0 }?.let { "الموسم $it" }, prog.episode.takeIf { it > 0 }?.let { "الحلقة $it" }).joinToString(" · ")
+                    else null,
+                    chName
+                ).joinToString("   ")
+                Poster.card(sink, imdb + if (prog.episode > 0) ":${prog.season}:${prog.episode}" else "", title, info, img)
+                curPipe?.expectWork(imdb, title, prog.season, prog.episode)
+            } catch (e: Exception) {
+                android.util.Log.w("TJSYNC", "iptv poster lookup: ${e.message}")
+            }
+        }, "tarjuman-epg").start()
     }
+
+    @Volatile private var epgGen = 0
 
     private fun release() {
         pipeline?.close(); pipeline = null
@@ -277,69 +372,40 @@ class PlayerActivity : Activity() {
         if (tee != null) TeeHub.idle(); tee = null
     }
 
-    /** Film time of a player: stream clock when known, otherwise its position. */
-    private fun mediaNow(p: ExoPlayer): Long {
-        val tl = p.currentTimeline
-        if (!tl.isEmpty) {
-            val w = Timeline.Window()
-            tl.getWindow(p.currentMediaItemIndex, w)
-            if (w.windowStartTimeMs != C.TIME_UNSET) return w.windowStartTimeMs + p.currentPosition
-        }
-        return p.currentPosition
-    }
+    // ========================================================================= Dynamic Millisecond Sync
 
-    /** ahead-player film time at a past device time (from the recorded samples) */
-    private fun aheadMediaAt(t: Long): Long? {
-        var best: Pair<Long, Long>? = null
-        for (s in clock) { if (s.first <= t) best = s else break }
-        val b = best ?: clock.firstOrNull() ?: return null
-        return b.second + (t - b.first)
-    }
+    private fun effectiveLagMs(): Long =
+        lag.lagMs.takeIf { it >= 0 } ?: lag.estimatedLagMs(delayMs)
 
     /**
-     * A translated sentence arrives: work out the device time its words are heard on screen,
-     * or tune the delay if it is already late.
+     * Inserts a cue ordered by spokenAt (NOT frozen display time!).
+     * Every 20 ms tick recomputes the exact display time against live AudioLag.
      */
     private fun place(cue: Cue) {
-        if (inAd(cue.spokenAt)) return               // part of an advert: never shown
+        if (inAd(cue.spokenAt)) return
         val now = SystemClock.elapsedRealtime()
-        val measured = lag.lagMs
-        val at: Long = if (measured >= 0) {
-            // exact: the listener heard it at spokenAt, the screen plays that sound `lag` ms later
-            cue.spokenAt + measured + Prefs.syncAdjustMs(this)
-        } else {
-            // first seconds of a channel, before the sound comparison has locked: player positions
-            val m = aheadMediaAt(cue.spokenAt) ?: return
-            val s = screen ?: return
-            now + (m - (mediaNow(s) - Prefs.syncAdjustMs(this)))
-        }
-        if (now > at + 250) {
-            // arrived after its moment: the screen should wait a little longer next time (hidden
-            // tuning) - at most one step per 10 s, so one bad moment cannot push the picture to 12 s
+        val liveLag = effectiveLagMs()
+        val targetAt = cue.spokenAt + liveLag + Prefs.syncAdjustMs(this)
+
+        if (now > targetAt + 350) {
             lastLateAt = now
-            if (now - lastGrowAt > 10000) {
+            if (lag.lagMs >= 0 && now - lastGrowAt > 12000) {
                 lastGrowAt = now
-                delayMs = min(12000L, delayMs + 1500L)
+                delayMs = min(10000L, delayMs + 1000L)
                 tee?.delayMs = delayMs
             }
-            if (now - at > cue.spokenDur + 800) {      // far too late for this one
-                android.util.Log.i("TJPLAY", "line dropped: ${now - at} ms late (lag=${lag.lagMs} delay=$delayMs) \"${cue.text.take(40)}\"")
+            if (now - targetAt > cue.spokenDur + 1200) {
+                android.util.Log.i("TJPLAY", "line dropped: ${now - targetAt} ms late (lag=${lag.lagMs} est=$liveLag) \"${cue.text.take(40)}\"")
                 return
             }
         }
-        val i = queue.indexOfFirst { it.first > at }
-        if (i < 0) queue.add(at to cue) else queue.add(i, at to cue)
+        val idx = queue.indexOfFirst { it.spokenAt > cue.spokenAt }
+        if (idx < 0) queue.add(cue) else queue.add(idx, cue)
     }
 
-    /** when the picture stopped (buffering on a slow connection, or held on purpose); 0 = moving */
     private var frozenSince = 0L
     val pictureMoving: Boolean get() = frozenSince == 0L
 
-    /**
-     * The subtitles follow the picture: while it is stopped nothing is shown, and when it moves
-     * again every waiting line (and the lag) is moved by exactly the time it was stopped, so the
-     * translation carries on in sync from where it was.
-     */
     private fun followPicture(s: ExoPlayer, now: Long) {
         val moving = s.isPlaying && s.playbackState == Player.STATE_READY
         if (!moving) {
@@ -353,33 +419,25 @@ class PlayerActivity : Activity() {
         if (frozenSince != 0L) {
             val stopped = now - frozenSince
             frozenSince = 0L
-            for (i in queue.indices) queue[i] = (queue[i].first + stopped) to queue[i].second
-            lag.shiftBy(stopped)
-            if (stopped > 300) android.util.Log.i("TJPLAY", "picture stopped $stopped ms: subtitles paused and moved")
+            // Only nudge AudioLag when screen genuinely paused; AudioLag's 1.5 s re-lock verifies exact truth
+            if (stopped in 400L..6000L) lag.shiftBy(stopped)
+            if (stopped > 300) android.util.Log.i("TJPLAY", "picture resumed after $stopped ms")
         }
     }
 
     private var lastGrowAt = 0L
     private var lastHoldAt = 0L
     private var holding = false
-
-    /**
-     * When the connection drops, the listener stalls while the screen keeps playing from its
-     * buffer, so the gap between them collapses (seen: 9 s -> 0.3 s) and every translated line
-     * arrives after its moment. The moment the measured lag is clearly short, the picture is held
-     * for exactly the missing time, so the gap is back at once instead of after a minute of losses.
-     */
     private var lastLateAt = 0L
     private var lastShrinkAt = 0L
     private var catchingUp = false
 
     /**
-     * The picture should be only as late as the translation needs. After a minute with no line
-     * arriving late, the wanted delay steps down (0.5 s, never under 5 s); while the picture is
-     * clearly later than wanted it plays 6 % faster (barely noticeable) until it is back.
+     * Keeps picture delay tight without distorting AudioLag correlation:
+     * uses gentle 1.025x catch-up only when lag exceeds target by > 3.5 s.
      */
     private fun trimDelay(s: ExoPlayer, now: Long) {
-        if (tee == null) return                       // HLS keeps its own live offset
+        if (tee == null) return
         if (now - lastLateAt > 60000 && now - lastShrinkAt > 60000 && delayMs > 5000) {
             lastShrinkAt = now
             delayMs = maxOf(5000L, delayMs - 500L)
@@ -387,11 +445,11 @@ class PlayerActivity : Activity() {
         }
         val measured = lag.lagMs
         if (measured < 0 || holding) return
-        if (!catchingUp && measured > delayMs + 2500) {
+        if (!catchingUp && measured > delayMs + 3500) {
             catchingUp = true
-            s.setPlaybackSpeed(1.06f)
-            android.util.Log.i("TJPLAY", "picture later than needed (lag=$measured want $delayMs): catching up")
-        } else if (catchingUp && measured <= delayMs + 500) {
+            s.setPlaybackSpeed(1.025f)
+            android.util.Log.i("TJPLAY", "gentle catch-up (lag=$measured want $delayMs)")
+        } else if (catchingUp && measured <= delayMs + 800) {
             catchingUp = false
             s.setPlaybackSpeed(1f)
             android.util.Log.i("TJPLAY", "caught up (lag=$measured)")
@@ -400,61 +458,54 @@ class PlayerActivity : Activity() {
 
     private fun keepDelay(s: ExoPlayer, now: Long) {
         val measured = lag.lagMs
-        if (holding || measured < 0 || !s.isPlaying || now - lastHoldAt < 12000) return
+        if (holding || measured < 0 || !s.isPlaying || now - lastHoldAt < 14000) return
         val missing = delayMs - measured
         if (missing < 2000) return
-        val hold = missing.coerceAtMost(9000L)
+        val hold = missing.coerceAtMost(7000L)
         lastHoldAt = now; holding = true
-        s.pause()   // followPicture() moves the waiting lines and the lag by the time it stays paused
-        android.util.Log.i("TJPLAY", "gap collapsed (lag=${measured} ms, want $delayMs): holding the picture $hold ms")
+        s.pause()
+        android.util.Log.i("TJPLAY", "gap tight (lag=${measured}ms want $delayMs): brief hold ${hold}ms")
         ui.postDelayed({ holding = false; if (screen === s) s.play() }, hold)
     }
 
     private val tick = object : Runnable {
         override fun run() {
-            val a = ahead; val s = screen
-            if (a != null) {
-                val now = SystemClock.elapsedRealtime()
-                clock.addLast(now to mediaNow(a))
-                while (clock.size > 1200) clock.removeFirst()       // ~2 min at 100 ms
-                if (s != null) { followPicture(s, now); keepDelay(s, now); trimDelay(s, now) }
+            val s = screen
+            val now = SystemClock.elapsedRealtime()
+            if (s != null) {
+                followPicture(s, now)
+                keepDelay(s, now)
+                trimDelay(s, now)
             }
-            if (s != null && subsOn && pictureMoving) {
-                val m = SystemClock.elapsedRealtime()
-                while (queue.isNotEmpty() && queue.first().first <= m) {
-                    val (start, cue) = queue.removeAt(0)
+            if (s != null && subsOn && pictureMoving && queue.isNotEmpty()) {
+                val liveLag = effectiveLagMs()
+                val adj = Prefs.syncAdjustMs(this@PlayerActivity)
+                while (queue.isNotEmpty()) {
+                    val cue = queue.first()
+                    val showAt = cue.spokenAt + liveLag + adj
+                    if (showAt > now) break
+                    queue.removeAt(0)
                     if (inAd(cue.spokenAt)) continue
                     shownSpokenAt = cue.spokenAt
-                    val late = m - start
-                    if (late > cue.spokenDur + 1200) continue
-                    val next = queue.firstOrNull()?.first
-                    var dur = max(cue.spokenDur + 450, 900L + cue.text.length * 38L) - late
-                    if (next != null) dur = min(dur, max(next - m - 60, 700L))
-                    showSub(cue.text, dur.coerceIn(700L, 7000L))
+                    val late = now - showAt
+                    if (late > cue.spokenDur + 1400) continue
+                    val nextShowAt = queue.firstOrNull()?.let { it.spokenAt + liveLag + adj }
+                    var dur = max(cue.spokenDur + 450, 950L + cue.text.length * 38L) - late
+                    if (nextShowAt != null) dur = min(dur, max(nextShowAt - now - 50, 650L))
+                    showSub(cue.text, dur.coerceIn(650L, 7000L))
                 }
             }
-            ui.postDelayed(this, 40)
+            ui.postDelayed(this, 20) // 20 ms precision tick!
         }
     }
 
-    // ------------------------------------------------------------------ subtitle drawing
+    // ========================================================================= Subtitles & Adverts
 
     private val hideSub = Runnable { subView.visibility = View.INVISIBLE }
-
-    // ------------------------------------------------------------------ adverts
-
-    /** stretches of sound (device time of the listener) judged to be adverts */
     private val adMarks = ArrayDeque<Pair<Long, Long>>()
-    /** when the line now on screen was spoken (-1 = none) */
     private var shownSpokenAt = -1L
-
-    /**
-     * Lines spoken this long before an advert clip are dropped too: the clip that opens an
-     * advert break is often not recognised yet, but the next one is, and the picture is still
-     * seconds behind, so they are removed before anyone sees them.
-     */
-    private val AD_BEFORE_MS = 6000L
-    private val AD_AFTER_MS = 1500L
+    private val AD_BEFORE_MS = 2000L
+    private val AD_AFTER_MS = 500L
 
     private fun inAd(spokenAt: Long): Boolean =
         adMarks.any { spokenAt >= it.first - AD_BEFORE_MS && spokenAt <= it.second + AD_AFTER_MS }
@@ -462,8 +513,8 @@ class PlayerActivity : Activity() {
     private fun markAd(start: Long, end: Long) {
         adMarks.addLast(start to end)
         while (adMarks.size > 60) adMarks.removeFirst()
-        val dropped = queue.count { inAd(it.second.spokenAt) }
-        queue.removeAll { inAd(it.second.spokenAt) }
+        val dropped = queue.count { inAd(it.spokenAt) }
+        queue.removeAll { inAd(it.spokenAt) }
         if (shownSpokenAt >= 0 && inAd(shownSpokenAt)) { subView.visibility = View.INVISIBLE; shownSpokenAt = -1L }
         if (dropped > 0) android.util.Log.i("TJSYNC", "advert: dropped $dropped waiting line(s)")
     }
@@ -477,9 +528,8 @@ class PlayerActivity : Activity() {
     }
 
     private val sink = object : SubSink {
-        // ready subtitle files too: nothing is shown while the picture is stopped
         override fun show(text: String, durationMs: Long) { ui.post { if (pictureMoving) showSub(text, durationMs) } }
-        override fun flash(text: String, durationMs: Long) { ui.post { showBanner(text, durationMs) } }
+        override fun flash(text: String, durationMs: Long) { ui.post { showBanner(text, defaultBannerHint(), durationMs) } }
         override fun hideSubtitle() { ui.post { subView.visibility = View.INVISIBLE } }
         override fun restyle() { ui.post { SubStyle.apply(this@PlayerActivity, subView) } }
         override fun card(poster: android.graphics.Bitmap?, title: String, info: String, durationMs: Long) {
@@ -487,54 +537,149 @@ class PlayerActivity : Activity() {
         }
     }
 
+    // ========================================================================= OSD Banner, Poster Card & Channel Drawer
+
     private var cardView: View? = null
 
-    /** Film / series recognised: poster, name and rating in the top corner for a few seconds. */
     private fun showCard(poster: android.graphics.Bitmap?, title: String, info: String, durationMs: Long) {
-        val content = findViewById<FrameLayout>(android.R.id.content) ?: return
-        cardView?.let { content.removeView(it) }
-        val box = android.widget.LinearLayout(this).apply {
-            orientation = android.widget.LinearLayout.HORIZONTAL
+        cardView?.let { root.removeView(it) }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(14f).toInt(), dp(12f).toInt(), dp(18f).toInt(), dp(12f).toInt())
-            background = GradientDrawable().apply { cornerRadius = dp(16f); setColor(0xD9101426.toInt()) }
+            setPadding(kit.dpi(14f), kit.dpi(12f), kit.dpi(18f), kit.dpi(12f))
+            background = GradientDrawable().apply {
+                cornerRadius = kit.dp(th.cardRadius)
+                setColor(0xE00C0E16.toInt())
+                setStroke(kit.dpi(1.5f), th.primary)
+            }
+            elevation = kit.dp(14f)
         }
-        if (poster != null) box.addView(android.widget.ImageView(this).apply {
-            setImageBitmap(poster); scaleType = android.widget.ImageView.ScaleType.CENTER_CROP
-        }, android.widget.LinearLayout.LayoutParams(dp(78f).toInt(), dp(116f).toInt()))
-        val texts = android.widget.LinearLayout(this).apply {
-            orientation = android.widget.LinearLayout.VERTICAL
-            setPadding(dp(14f).toInt(), 0, 0, 0)
-            addView(TextView(this@PlayerActivity).apply {
-                text = title; setTextColor(Color.WHITE); typeface = Typeface.DEFAULT_BOLD
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f); maxLines = 2
-            })
-            if (info.isNotBlank()) addView(TextView(this@PlayerActivity).apply {
-                text = info; setTextColor(0xFFFFC94A.toInt()); setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
-                setPadding(0, dp(6f).toInt(), 0, 0)
+        if (poster != null) {
+            box.addView(ImageView(this).apply {
+                setImageBitmap(poster)
+                scaleType = ImageView.ScaleType.CENTER_CROP
+                clipToOutline = true
+                outlineProvider = object : ViewOutlineProvider() {
+                    override fun getOutline(v: View, o: Outline) { o.setRoundRect(0, 0, v.width, v.height, kit.dp(10f)) }
+                }
+            }, LinearLayout.LayoutParams(kit.dpi(78f), kit.dpi(116f)))
+        }
+        val texts = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(kit.dpi(14f), 0, kit.dpi(4f), 0)
+            addView(kit.txt(title, 19f, Color.WHITE, weight = 2).apply { maxLines = 2 })
+            if (info.isNotBlank()) addView(kit.txt(info, 14.5f, th.primary, weight = 1).apply {
+                setPadding(0, kit.dpi(6f), 0, 0)
             })
         }
-        box.addView(texts, android.widget.LinearLayout.LayoutParams(dp(300f).toInt(), WRAP_CONTENT))
-        content.addView(box, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.END).apply {
-            topMargin = dp(28f).toInt(); rightMargin = dp(28f).toInt(); leftMargin = dp(28f).toInt()
+        box.addView(texts, LinearLayout.LayoutParams(kit.dpi(290f), WRAP_CONTENT))
+        box.alpha = 0f; box.translationY = -kit.dp(16f)
+        root.addView(box, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.END).apply {
+            topMargin = kit.dpi(26f); marginEnd = kit.dpi(28f)
         })
+        box.animate().alpha(1f).translationY(0f).setDuration(300).setInterpolator(DecelerateInterpolator()).start()
         cardView = box
-        ui.postDelayed({ if (cardView === box) { content.removeView(box); cardView = null } }, durationMs)
+        ui.postDelayed({
+            if (cardView === box) {
+                box.animate().alpha(0f).setDuration(350).withEndAction {
+                    root.removeView(box); if (cardView === box) cardView = null
+                }.start()
+            }
+        }, durationMs)
     }
 
-    private val hideBanner = Runnable { banner.visibility = View.INVISIBLE }
-    private fun showBanner(text: String, dur: Long = 3000) {
-        banner.text = text
-        banner.visibility = View.VISIBLE
-        ui.removeCallbacks(hideBanner); ui.postDelayed(hideBanner, dur)
+    private fun defaultBannerHint(): String {
+        val adj = Prefs.syncAdjustMs(this)
+        val syncTxt = if (lag.lagMs >= 0) kit.str("تزامن صوتي دقيق ✓", "Acoustic Sync ✓") else kit.str("جارٍ المزامنة…", "Syncing…")
+        val adjTxt = if (adj != 0L) " (${if (adj > 0) "+" else ""}${adj}ms)" else ""
+        return "$syncTxt$adjTxt  ·  " + kit.str("▲▼ قناة · ◀▶ تزامن · OK القنوات", "▲▼ Ch · ◀▶ Sync · OK List")
     }
 
-    /** Subtitle key while watching here: subtitles on / off (no capture permission involved). */
+    private val hideBanner = Runnable {
+        bannerBox.animate().alpha(0f).setDuration(260).withEndAction { bannerBox.visibility = View.INVISIBLE }.start()
+    }
+
+    private fun showBanner(title: String, meta: String = defaultBannerHint(), dur: Long = 3400) {
+        bannerTitle.text = title
+        bannerMeta.text = meta
+        bannerBox.visibility = View.VISIBLE
+        bannerBox.animate().cancel()
+        bannerBox.alpha = 1f
+        ui.removeCallbacks(hideBanner)
+        ui.postDelayed(hideBanner, dur)
+    }
+
+    /** Translucent in-player Quick Channel Drawer (OK / MENU). */
+    private fun openDrawer() {
+        if (drawer != null || channels.isEmpty()) return
+        val dim = FrameLayout(this).apply {
+            setBackgroundColor(0x9905070B.toInt())
+            isClickable = true
+            setOnClickListener { closeDrawer() }
+        }
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(kit.dpi(18f), kit.dpi(18f), kit.dpi(18f), kit.dpi(18f))
+            background = GradientDrawable().apply {
+                cornerRadius = kit.dp(th.modalRadius)
+                setColor(0xEB10131C.toInt())
+                setStroke(kit.dpi(1.5f), th.border)
+            }
+            isClickable = true
+        }
+        panel.addView(kit.txt(kit.str("القنوات السريعة", "Quick Channels"), 19f, Color.WHITE, weight = 2).apply {
+            setPadding(kit.dpi(6f), 0, kit.dpi(6f), kit.dpi(10f))
+        })
+
+        val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; clipChildren = false }
+        val from = max(0, index - 15)
+        val to = min(channels.size, from + 45)
+        var currentRow: View? = null
+        for (i in from until to) {
+            val ch = channels[i]
+            val active = i == index
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(kit.dpi(14f), kit.dpi(11f), kit.dpi(14f), kit.dpi(11f))
+                background = kit.cardStateBg(radius = th.buttonRadius, baseFill = 0xFF1A1E2A.toInt(), focusedFill = 0xFF282E3E.toInt(), selected = active)
+                kit.makeFocusable(this, 1.03f)
+                setOnClickListener { play(i) }
+            }
+            row.addView(kit.txt("${i + 1}", 14f, th.primary, weight = 2, mono = true).apply {
+                minWidth = kit.dpi(36f)
+            })
+            row.addView(kit.txt(ch.name, 15f, Color.WHITE, weight = if (active) 2 else 1).apply {
+                maxLines = 1; ellipsize = TextUtils.TruncateAt.END
+            }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            if (active) row.addView(kit.txt("●", 14f, th.success, weight = 2))
+            list.addView(row, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = kit.dpi(6f) })
+            if (active) currentRow = row
+        }
+        val scroll = ScrollView(this).apply { isVerticalScrollBarEnabled = false; addView(list) }
+        panel.addView(scroll, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
+
+        dim.addView(panel, FrameLayout.LayoutParams(kit.dpi(380f), MATCH_PARENT, Gravity.START).apply {
+            setMargins(kit.dpi(22f), kit.dpi(22f), kit.dpi(22f), kit.dpi(22f))
+        })
+        root.addView(dim, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        drawer = dim
+        currentRow?.post { currentRow.requestFocus() } ?: list.getChildAt(0)?.post { list.getChildAt(0)?.requestFocus() }
+    }
+
+    private fun closeDrawer(): Boolean {
+        val d = drawer ?: return false
+        (d.parent as? ViewGroup)?.removeView(d)
+        drawer = null
+        return true
+    }
+
+    /** Subtitle key while watching here: subtitles on / off. */
     fun toggleSubs() {
         ui.post {
             subsOn = !subsOn
             if (!subsOn) subView.visibility = View.INVISIBLE
-            showBanner(if (subsOn) "✓ الترجمة مفعّلة" else "⏸ الترجمة متوقفة", 1800)
+            showBanner(if (subsOn) kit.str("✓ الترجمة مفعّلة", "✓ Subtitles On") else kit.str("⏸ الترجمة متوقفة", "⏸ Subtitles Paused"), defaultBannerHint(), 2000)
         }
     }
 
@@ -545,8 +690,13 @@ class PlayerActivity : Activity() {
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+        if (drawer != null) {
+            if (keyCode == KeyEvent.KEYCODE_BACK || keyCode == KeyEvent.KEYCODE_MENU) { closeDrawer(); return true }
+            return super.onKeyDown(keyCode, event)
+        }
         if (keyCode in KeyEvent.KEYCODE_0..KeyEvent.KEYCODE_9 && channels.isNotEmpty()) {
-            digits.append(keyCode - KeyEvent.KEYCODE_0); showBanner("$digits")
+            digits.append(keyCode - KeyEvent.KEYCODE_0)
+            showBanner("●  $digits", kit.str("الانتقال للقناة…", "Jumping to channel…"), 2000)
             ui.removeCallbacks(jump)
             if (digits.length >= channels.size.toString().length) jump.run() else ui.postDelayed(jump, 650)
             return true
@@ -554,8 +704,19 @@ class PlayerActivity : Activity() {
         when (keyCode) {
             KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_CHANNEL_UP -> { if (channels.isNotEmpty()) play(index + 1); return true }
             KeyEvent.KEYCODE_DPAD_DOWN, KeyEvent.KEYCODE_CHANNEL_DOWN -> { if (channels.isNotEmpty()) play(index - 1); return true }
-            KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_INFO -> {
-                if (channels.isNotEmpty()) showBanner("${index + 1}  ${channels[index].name}")
+            KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                val delta = if ((keyCode == KeyEvent.KEYCODE_DPAD_LEFT) == kit.isArabic) 100L else -100L
+                val next = Prefs.syncAdjustMs(this) + delta
+                Prefs.setSyncAdjustMs(this, next)
+                val sign = if (next > 0) "+" else ""
+                showBanner(kit.str("التزامن: ${sign}${next} ms", "Sync: ${sign}${next} ms"), defaultBannerHint(), 2200)
+                return true
+            }
+            KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_MENU -> {
+                openDrawer(); return true
+            }
+            KeyEvent.KEYCODE_INFO -> {
+                if (channels.isNotEmpty()) showBanner("${index + 1}  ·  ${channels[index].name}", defaultBannerHint())
                 return true
             }
         }

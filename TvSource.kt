@@ -82,9 +82,13 @@ object TvSource {
             val isIp = name.contains("ip", true) || name.contains("iptv", true) || list.first().type == TvContract.Channels.TYPE_OTHER
             out.add(Source(inputId, if (isIp) "IP Channels" else name, list, inputId))
         }
-        // inputs without readable channels (e.g. HDMI / tuner that hides its list): still tunable
+        // inputs without readable channels (e.g. DTVKit satellite tuner that keeps its own list): still tunable!
         if (out.isEmpty()) inputs.filter { it.type == TvInputInfo.TYPE_TUNER || it.type == TvInputInfo.TYPE_OTHER }
-            .forEach { out.add(Source(it.id, label[it.id] ?: "الرسيفر", emptyList(), it.id)) }
+            .forEach {
+                val raw = label[it.id] ?: ""
+                val nice = if (raw.isBlank() || raw.contains("dtv", true) || raw.contains("tuner", true) || raw.contains("com.")) "القنوات الفضائية" else raw
+                out.add(Source(it.id, nice, emptyList(), it.id))
+            }
         return out
     }
 
@@ -130,10 +134,16 @@ class TvActivity : Activity() {
         tv = TvView(this)
         root.addView(tv, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         val d = resources.displayMetrics.density
+        val kit = UiKit(this, UiThemes.current(this))
+        val th = kit.t
         banner = TextView(this).apply {
             setTextColor(Color.WHITE); setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f); typeface = Typeface.DEFAULT_BOLD
-            setPadding((18 * d).toInt(), (10 * d).toInt(), (18 * d).toInt(), (10 * d).toInt())
-            background = GradientDrawable().apply { cornerRadius = 14 * d; setColor(0x99000000.toInt()) }
+            setPadding((20 * d).toInt(), (11 * d).toInt(), (20 * d).toInt(), (11 * d).toInt())
+            background = GradientDrawable().apply {
+                cornerRadius = th.cardRadius * d
+                setColor(0xD60C0E14.toInt())
+                setStroke((1.5f * d).toInt(), th.primary)
+            }
             visibility = View.INVISIBLE
         }
         root.addView(banner, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.START).apply {
