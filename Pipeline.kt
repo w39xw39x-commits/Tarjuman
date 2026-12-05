@@ -122,14 +122,25 @@ class Pipeline(
     @Volatile private var lastSubsCheck = 0L
     @Volatile private var checkingSubs = false
 
+    /** Called on a satellite channel zap: immediately re-check whether the new channel has burned-in Arabic subtitles. */
+    fun onChannelChanged() {
+        synchronized(subVotes) { subVotes.clear() }
+        lastSubsCheck = 0L
+        if (subtitled) {
+            subtitled = false
+            sync.silent = false
+        }
+    }
+
     /**
      * A frame from the screen: are subtitles in the viewer's language burned into it? Two "yes"
-     * out of the last three looks = subtitled channel (checked every 20 s, every 60 s once settled).
+     * out of the last three looks = subtitled channel (checked every 15 s until settled, then every 45 s
+     * so zapping to an Arabic-subtitled movie channel is ALWAYS detected automatically).
      */
     fun checkBurnedSubs(frame: android.graphics.Bitmap) {
         val now = SystemClock.elapsedRealtime()
-        val settledNo = synchronized(subVotes) { !subtitled && subVotes.size >= 2 && subVotes.all { !it } }
-        if (closed || checkingSubs || settledNo || now - lastSubsCheck < 30000L) return
+        val settled = synchronized(subVotes) { subVotes.size >= 3 && subVotes.all { it == subtitled } }
+        if (closed || checkingSubs || now - lastSubsCheck < (if (settled) 45000L else 15000L)) return
         lastSubsCheck = now
         val jpeg = bottomJpeg(frame) ?: return       // black frame (protected satellite picture): nothing to judge
         checkingSubs = true

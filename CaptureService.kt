@@ -138,7 +138,7 @@ class CaptureService : Service() {
         overlay?.flash("✓ الترجمة مفعّلة (صوت الرسيفر)  ←  ${Prefs.target(this).label}")
         // the shell is there: read the receiver's banner after every zap (poster + what to expect).
         // Always on: knowing what is playing does not depend on the "ready subtitles" option.
-        nowPlaying = NowPlaying(this, overlay) { imdb, title, season, episode ->
+        nowPlaying = NowPlaying(this, overlay, onZap = { pipeline?.onChannelChanged() }) { imdb, title, season, episode ->
             pipeline?.expectWork(imdb, title, season, episode)
         }.also { it.start() }
         // Auto-reconnect loop: if the local shell audio pipe ever drops on a satellite channel,

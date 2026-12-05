@@ -28,6 +28,7 @@ import java.util.concurrent.Executors
 class NowPlaying(
     ctx: Context,
     private val sink: SubSink?,
+    private val onZap: (() -> Unit)? = null,
     private val onWork: (imdb: String, title: String, season: Int, episode: Int) -> Unit,
 ) {
     private val app = ctx.applicationContext
@@ -40,7 +41,7 @@ class NowPlaying(
 
     /** the receiver announces playback changes (zap, new channel) with this broadcast */
     private val zap = object : BroadcastReceiver() {
-        override fun onReceive(c: Context?, i: Intent?) { schedule(1400) }
+        override fun onReceive(c: Context?, i: Intent?) { onZap?.invoke(); schedule(1400) }
     }
 
     fun start() {
