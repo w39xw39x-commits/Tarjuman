@@ -128,8 +128,8 @@ class Pipeline(
      */
     fun checkBurnedSubs(frame: android.graphics.Bitmap) {
         val now = SystemClock.elapsedRealtime()
-        val settled = synchronized(subVotes) { subVotes.size >= 3 && subVotes.all { it == subtitled } }
-        if (closed || checkingSubs || now - lastSubsCheck < (if (settled) 60000L else 20000L)) return
+        val settledNo = synchronized(subVotes) { !subtitled && subVotes.size >= 2 && subVotes.all { !it } }
+        if (closed || checkingSubs || settledNo || now - lastSubsCheck < 30000L) return
         lastSubsCheck = now
         val jpeg = bottomJpeg(frame) ?: return       // black frame (protected satellite picture): nothing to judge
         checkingSubs = true

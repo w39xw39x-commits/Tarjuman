@@ -524,6 +524,7 @@ class PlayerActivity : Activity() {
         subView.text = text
         subView.visibility = View.VISIBLE
         lastShownAt = SystemClock.elapsedRealtime()
+        android.util.Log.i("TJSYNC", "player sub lag=${lag.lagMs}ms dur=${dur}ms ${text.replace('\n', ' ').take(48)}")
         ui.removeCallbacks(hideSub); ui.postDelayed(hideSub, dur)
     }
 

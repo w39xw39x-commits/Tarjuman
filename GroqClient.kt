@@ -24,14 +24,16 @@ data class Stt(val segs: List<SttSeg>, val language: String, val ad: Boolean = f
 class AiClient(private val key: String) {
     companion object {
         const val FALLBACK = "gemini-flash-lite-latest"
-        /** Verified fast models first: lowest latency and resilient quota rotation */
+        /** Full 2026 Gemini model pool: each model has its own free quota & rotates seamlessly */
         private val CHAIN = listOf(
             "gemini-flash-lite-latest",
+            "gemini-3.5-flash-lite",
+            "gemini-3.1-flash-lite",
             "gemini-2.5-flash-lite",
-            "gemini-2.5-flash",
             "gemini-flash-latest",
-            "gemini-2.0-flash-lite",
-            "gemini-2.0-flash",
+            "gemini-3.8-flash",
+            "gemini-3.5-flash",
+            "gemini-2.5-flash",
         )
         private val coolUntil = java.util.concurrent.ConcurrentHashMap<String, Long>()
         private val keyIdx = java.util.concurrent.atomic.AtomicInteger(0)
@@ -203,33 +205,35 @@ class AiClient(private val key: String) {
         val body = JSONObject()
             .put("contents", JSONArray().put(JSONObject().put("role", "user").put("parts", parts)))
             .put("generationConfig", cfg)
-        val text = try {
-            post(model, body)
-        } catch (e: HttpError) {
-            when {
-                e.code == 400 && thinkingOff -> { // model without thinking control: retry plainly
+        // Pick the first healthy model not currently in cooldown (avoids wasting 1-2 s hitting 429/503 again)
+        val nowMs = System.currentTimeMillis()
+        val ordered = ArrayList<String>(CHAIN.size + 1)
+        if ((coolUntil[model] ?: 0L) <= nowMs) ordered.add(model)
+        for (m in CHAIN) if (m != model && (coolUntil[m] ?: 0L) <= nowMs) ordered.add(m)
+        if (ordered.isEmpty()) ordered.add(model)
+
+        var text: String? = null
+        var lastErr: Exception? = null
+        for (m in ordered) {
+            try {
+                text = post(m, body)
+                break
+            } catch (e: HttpError) {
+                if (e.code == 400 && thinkingOff) {
                     thinkingOff = false
                     cfg.remove("thinkingConfig")
-                    post(model, body)
+                    try { text = post(m, body); break } catch (x: Exception) { lastErr = x; continue }
                 }
-                // strong model busy or missing: the fast model answers instead
-                e.code == 503 || e.code == 404 || e.code == 429 -> {
-                    coolUntil[model] = System.currentTimeMillis() + (if (e.code == 404) 3600_000L else e.retryAfterSec * 1000L + 20_000L)
-                    var last: Exception = e
-                    var ok: String? = null
-                    for (m in CHAIN) {
-                        if (m == model || (coolUntil[m] ?: 0L) > System.currentTimeMillis()) continue
-                        try { ok = post(m, body); break } catch (x: HttpError) {
-                            last = x
-                            coolUntil[m] = System.currentTimeMillis() + (if (x.code == 404) 3600_000L else x.retryAfterSec * 1000L + 20_000L)
-                        }
-                    }
-                    ok ?: throw last
+                if (e.code == 503 || e.code == 404 || e.code == 429) {
+                    coolUntil[m] = System.currentTimeMillis() + (if (e.code == 404) 3600_000L else e.retryAfterSec * 1000L + 15_000L)
+                    lastErr = e
+                    continue
                 }
-                else -> throw e
+                throw e
             }
         }
-        val res = JSONObject(text)
+        val resText = text ?: throw (lastErr ?: HttpError(429, 3, "all models busy"))
+        val res = JSONObject(resText)
         val cand = res.optJSONArray("candidates")?.optJSONObject(0) ?: return JSONObject()
         val sb = StringBuilder()
         val ps = cand.optJSONObject("content")?.optJSONArray("parts") ?: JSONArray()
