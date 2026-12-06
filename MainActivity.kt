@@ -1462,14 +1462,41 @@ class MainActivity : Activity() {
             }
         })
 
+        // Creative Animated QAYVEX Developer Signature placed prominently at bottom-end of Settings
+        val devBadgeWrap = FrameLayout(this).apply {
+            clipChildren = false
+            clipToPadding = false
+        }
+        val devBadge = DevSignatureView(this, t).apply {
+            contentDescription = "QAYVEX — تخيل ما يتجاوز الغد"
+            kit.makeFocusable(this, 1.04f) { has -> pulse(has) }
+            setOnClickListener {
+                pulse(true)
+                Toast.makeText(this@MainActivity, "QAYVEX · تخيل ما يتجاوز الغد", Toast.LENGTH_SHORT).show()
+            }
+        }
+        val badgeW = if (kit.isPhone) MATCH_PARENT else kit.dpi(260f)
+        val badgeH = kit.dpi(if (kit.isPhone) 142f else 150f)
+        devBadgeWrap.addView(
+            devBadge,
+            FrameLayout.LayoutParams(badgeW, badgeH, if (kit.isPhone) Gravity.CENTER_HORIZONTAL else (Gravity.BOTTOM or Gravity.END))
+        )
+
         if (kit.isPhone) {
             settingsCols.addView(colA, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
             settingsCols.addView(colB, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+            root.addView(settingsCols)
+            root.addView(devBadgeWrap, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
+                topMargin = kit.dpi(12f)
+            })
         } else {
+            colB.addView(devBadgeWrap, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
+                topMargin = kit.dpi(8f)
+            })
             settingsCols.addView(colA, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = kit.dpi(14f) })
             settingsCols.addView(colB, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            root.addView(settingsCols)
         }
-        root.addView(settingsCols)
         scroll.addView(root)
         return scroll
     }

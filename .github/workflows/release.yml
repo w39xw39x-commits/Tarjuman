@@ -32,8 +32,8 @@ jobs:
             "proguard-rules.pro": "app", "release.jks": "app",
             "index.html": "site", "_headers": "site",
           }
-          # the app logo (transparent PNGs): one size for every screen density
-          images = {"logo.png", "logo_fg.png", "banner.png", "ic_stat.png"}
+          # the app logo + developer logo (transparent PNGs): one size for every screen density
+          images = {"logo.png", "logo_fg.png", "banner.png", "ic_stat.png", "dev_logo.png"}
           def move(src, folder, name=None):
               os.makedirs(folder, exist_ok=True)
               shutil.copy(src, os.path.join(folder, name or os.path.basename(src)))
